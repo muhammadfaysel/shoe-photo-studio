@@ -367,17 +367,20 @@ def _sole_rescue(lab: np.ndarray, shadow_like: np.ndarray, alpha: np.ndarray,
 # ----------------------------------------------------------------------------
 
 REFINE_MAX_PIXELS = 700_000  # the sole-zone crop is solved at most this big (speed / memory)
+BGCOL_MAX_L = 42.0
 REFINE_ZONE_START = 0.40     # sole zone = lower 60% of the shoe (heel counter, midsole, outsole)
-# A piece under the shoe that neither model kept is shown only if it looks like
-# solid outsole rubber in the original photo: dark, even and smooth.
-RUBBER_MAX_L = 15.0          # mean lightness (Lab L, 0-100)
-RUBBER_MAX_L_STD = 10.0      # lightness spread inside the piece
-RUBBER_MAX_TEXTURE = 20.0    # mean edge strength (bubble wrap / reflections are higher)
+# A piece under the shoe that no model kept is shown only if it looks like
+# solid outsole rubber in the original photo: dark, even, smooth, and joined to
+# dark rubber the models did keep.
+RUBBER_MAX_L = 18.0            # mean lightness (Lab L, 0-100)
+RUBBER_MAX_L_STD = 10.0        # lightness spread inside the piece
+RUBBER_MAX_TEXTURE = 20.0      # mean edge strength (bubble wrap / reflections are higher)
 RUBBER_MIN_DARK_CONTACT = 0.5  # share of the touching kept shoe that is dark (continuous rubber)
 
 
 def _sole_edge_refine(lab: np.ndarray, alpha: np.ndarray, model_alpha: np.ndarray,
-                      second: Optional[np.ndarray], shadow_like: np.ndarray, alpha_on: int):
+                      second: Optional[np.ndarray], shadow_like: np.ndarray, alpha_on: int,
+                      extra: Optional[np.ndarray] = None):
     """Re-decide the lower part of the shoe (sole zone) as one clean shape.
 
     Why: both models often cut a dark outsole (navy / black rubber under a white
@@ -405,6 +408,8 @@ def _sole_edge_refine(lab: np.ndarray, alpha: np.ndarray, model_alpha: np.ndarra
     if sec is None:
         return None
     U = np.maximum(model_alpha, sec)
+    if extra is not None and extra.shape == alpha.shape:
+        U = np.maximum(U, extra)  # a third model's view counts as evidence only
     # "Sure" = both models agree (one confident, the other at least half sure).
     # A pixel only ONE model is confident about (typically a shadow, a table
     # reflection or bubble wrap under the sole that the main model kept) is not
@@ -418,7 +423,9 @@ def _sole_edge_refine(lab: np.ndarray, alpha: np.ndarray, model_alpha: np.ndarra
     ab = _bbox(agree)
     bottom_band = np.zeros_like(agree)
     bottom_band[ab[1] + int(0.75 * (ab[3] - ab[1])):, :] = True
-    conf_main = agree | ((model_alpha >= 200) & ~bottom_band)
+    # The main model (BiRefNet) is reliable: its confident pixels stay protected.
+    # Leftovers it is sure about are handled by the backdrop-colour check below.
+    conf_main = agree | (model_alpha >= 200)
     conf = conf_main | ((sec >= 200) & ~shadow_like) | ((alpha >= 250) & (model_alpha >= 64) & ~(bottom_band & (sec < 64)))
     if not conf.any():
         return None
@@ -509,52 +516,100 @@ def _sole_edge_refine(lab: np.ndarray, alpha: np.ndarray, model_alpha: np.ndarra
         if hs[i] < max(20, 0.00005 * diag * diag):
             fgm |= hl == i + 1
 
-    # Reflection / dark shadow check (shiny table, glass, polished floor):
-    # a reflection or deep shadow under the shoe is dark and can look like
-    # rubber, but neither model sees any of it. A real outsole that the models
-    # cut away is still faintly seen by at least one of them over a good part
-    # of its area (soft alpha). New pieces with almost no such evidence are
-    # dropped and stay background.
-    added = fgm & ~confc & (Uc < 128)
-    if added.any():
-        al_, an_, as_ = _components(added)
-        # Texture of the original photo (lightness edges), to tell solid rubber
-        # from bubble wrap, glass reflections, patterned tables and shadows.
+    # Strict rule under the sole: below the lowest pixel BOTH models agree is
+    # shoe (in each column), a piece is only kept when the photo clearly shows
+    # it belongs to the shoe:
+    #   * at least one model faintly sees most of it (a real outsole the
+    #     models cut away is still half-seen; a reflection, shadow, glass or
+    #     bubble wrap is not), and
+    #   * its colours look like the shoe's own colours more than like the
+    #     backdrop around the sole.
+    # Anything doubtful there stays background. Nothing is guessed or painted.
+    agree_c = conf_main[c] if conf_main is not None else confc
+    lowest = np.where(agree_c.any(axis=0), ch - 1 - np.argmax(agree_c[::-1, :], axis=0), -1)
+    under = (yy > lowest[None, :]) & (lowest[None, :] >= 0)
+    doubt = fgm & ~agree_c & (under | (Uc < 128))
+    if doubt.any():
+        lr_full = lr if lr.shape == fgm.shape else np.asarray(
+            Image.fromarray(lr.astype(np.float32)).resize((cw, ch), Image.Resampling.BILINEAR))
+        dl, dn, ds = _components(doubt)
+        for i in range(dn):
+            region = dl == i + 1
+            seen = float((Uc[region] >= 8).mean())
+            shoe_colour = float(np.median(lr_full[region]))
+            if _STATS is not None:
+                _STATS.append((int(ds[i]), round(seen, 3), round(shoe_colour, 2)))
+            if ds[i] >= 15 and (seen < 0.5 or shoe_colour < 0.5):
+                fgm &= ~region
+        lb, nl = ndi.label(fgm, structure=np.ones((3, 3), bool))
+        ids = np.unique(lb[confc & fgm])
+        fgm = np.isin(lb, ids[ids > 0])
+
+    # Solid-rubber rule: a piece that NO model kept (all below half sure) is only
+    # shown when the original photo clearly shows outsole rubber there: dark,
+    # even and smooth, AND continuing dark rubber the models did keep. A dark
+    # strip under a white / pale sole (contact shadow, bubble wrap, glass
+    # reflection) fails this and stays background. Nothing is guessed.
+    unseen = fgm & ~confc & (Uc < 128) & under  # only below the sole, never inside the shoe
+    if ab[3] >= h - 2:
+        unseen[:] = False  # shoe cut off at the bottom of the photo: no sole bottom to check
+    if unseen.any():
         Lsm = ndi.gaussian_filter(Lc[..., 0].astype(np.float32), 1.0)
         grad = np.hypot(ndi.sobel(Lsm, 0), ndi.sobel(Lsm, 1))
-        for i in range(an_):
-            region = al_ == i + 1
-            if as_[i] >= 30 and float((Uc[region] >= 8).mean()) < 0.35:
-                fgm &= ~region
+        ul, un, us = _components(unseen)
+        for i in range(un):
+            region = ul == i + 1
+            # only pieces on the outer edge (under the sole); pieces enclosed by
+            # the shoe are inside it (tongue, lining shadows) and are left alone
+            if not (_dilate_disk(region, 2) & ~fgm).any():
                 continue
-            # No guessing: a piece neither model kept is only shown when the
-            # original photo clearly shows solid outsole rubber there: dark AND
-            # smooth (even colour, no pattern). Bubble wrap, reflections on
-            # glass, a table pattern or a soft shadow under a white sole are
-            # textured or not dark enough, so they stay background.
+            # and only at the very bottom of the shoe (lowest 20%), where a
+            # shadow, reflection or bubble wrap under the sole appears
+            if float(np.nonzero(region)[0].mean()) + y0 < ab[1] + 0.80 * (ab[3] - ab[1]):
+                continue
             Lr = Lc[..., 0][region]
-            solid_rubber = (float(Lr.mean()) < RUBBER_MAX_L and float(Lr.std()) < RUBBER_MAX_L_STD
-                            and float(grad[region].mean()) < RUBBER_MAX_TEXTURE)
-            # ...and it must continue dark rubber that the models DID keep: most
-            # of the shoe it touches is dark too. A dark strip under a white or
-            # pale sole is a contact shadow or reflection, not a hidden outsole.
-            if solid_rubber:
+            ok = (float(Lr.mean()) < RUBBER_MAX_L and float(Lr.std()) < RUBBER_MAX_L_STD
+                  and float(grad[region].mean()) < RUBBER_MAX_TEXTURE)
+            if ok:
                 touch = _dilate_disk(region, 3) & (Uc >= 128)
-                solid_rubber = bool(touch.any()) and float((Lc[..., 0][touch] < 30).mean()) >= RUBBER_MIN_DARK_CONTACT
-            if _STATS is not None and as_[i] >= 300:
+                ok = bool(touch.any()) and float((Lc[..., 0][touch] < 30).mean()) >= RUBBER_MIN_DARK_CONTACT
+            if _STATS is not None and us[i] >= 300:
                 _t = _dilate_disk(region, 3) & (Uc >= 128)
-                _STATS.append(("rubber", int(as_[i]), round(float(Lr.mean()), 1), round(float(Lr.std()), 1),
-                               round(float(grad[region].mean()), 1), int(_t.sum()),
-                               round(float((Lc[..., 0][_t] < 30).mean()), 2) if _t.any() else None, solid_rubber))
-            if not solid_rubber:
+                _STATS.append(("rubber", int(us[i]), round(float(Lr.mean()), 1), round(float(Lr.std()), 1), round(float(grad[region].mean()), 1), round(float((Lc[..., 0][_t] < 30).mean()), 2) if _t.any() else None, ok))
+            if not ok:
                 fgm &= ~region
+        lb, nl = ndi.label(fgm, structure=np.ones((3, 3), bool))
+        ids = np.unique(lb[confc & fgm])
+        fgm = np.isin(lb, ids[ids > 0])
+
+    # Backdrop-coloured pieces at the bottom outline: even where the models
+    # agree, a piece in the lowest part of the shoe whose colours belong to the
+    # backdrop around the sole (bubble wrap, glass, table, cast shadow under a
+    # white sole) is not shoe. It is removed when it sits on the outer edge.
+    band_c = bottom_band[c]
+    lr_b = lr if lr.shape == fgm.shape else np.asarray(
+        Image.fromarray(lr.astype(np.float32)).resize((cw, ch), Image.Resampling.BILINEAR))
+    edge_zone = fgm & ~_erode_disk(fgm, max(3, int(0.03 * diag)))
+    # only dark, colourless pixels: white, cream or shaded-cream sole is never removed here
+    secc_all = sec[c]; extra_c = extra[c] if (extra is not None and extra.shape == alpha.shape) else None
+    bgcol = fgm & band_c & (lr_b < -0.5) & edge_zone & (Lc[..., 0] < BGCOL_MAX_L) & (np.abs(Lc[..., 2]) < 8) & (np.abs(Lc[..., 1]) < 8)
+    bg_removed = np.zeros_like(fgm)
+    if bgcol.any():
+        bl, bn, bs = _components(bgcol)
+        for i in range(bn):
+            region = bl == i + 1
+            if bs[i] >= 15 and float(np.median(lr_b[region])) < -1.5:
+                if _STATS is not None:
+                    _STATS.append(("bgcol", int(bs[i]), round(float(np.median(lr_b[region])), 2), int(np.median(Uc[region])), int(np.median(secc_all[region])), int(np.median(extra_c[region])) if extra_c is not None else -1, round(float(np.median(Lc[..., 0][region])), 1), round(float(np.median(Lc[..., 1][region])), 1), round(float(np.median(Lc[..., 2][region])), 1)))
+                fgm &= ~region
+                bg_removed |= region
         lb, nl = ndi.label(fgm, structure=np.ones((3, 3), bool))
         ids = np.unique(lb[confc & fgm])
         fgm = np.isin(lb, ids[ids > 0])
 
     soft = ndi.gaussian_filter(fgm.astype(np.float32), 0.8) * 255.0
     old = alpha[c].astype(np.float32)
-    new = np.where(conf_main[c], np.maximum(old, soft), soft)
+    new = np.where(conf_main[c] & fgm, np.maximum(old, soft), soft)
     # the top edge of the crop blends into the untouched alpha above it
     ramp = np.clip(np.arange(ch, dtype=np.float32) / max(1.0, 0.04 * diag), 0, 1)[:, None]
     new = ramp * new + (1 - ramp) * old
@@ -563,7 +618,7 @@ def _sole_edge_refine(lab: np.ndarray, alpha: np.ndarray, model_alpha: np.ndarra
     # models half-kept is more likely a real (pale / blurred) shoe part.
     secc = sec[c]
     hide = (new < old - 32)
-    keep_old = hide & (secc >= 128)
+    keep_old = hide & (secc >= 128) & ~bg_removed
     hl2, hn2, hs2 = _components(hide & ~keep_old)
     shoe_px = max(1, int(confc.sum()))
     for i in range(hn2):
@@ -571,6 +626,9 @@ def _sole_edge_refine(lab: np.ndarray, alpha: np.ndarray, model_alpha: np.ndarra
         # a large piece is kept unless its colours clearly belong to the backdrop
         if hs2[i] > 0.01 * shoe_px and float(np.median(lr[region])) > -1.0:
             keep_old |= region
+    # Never hide what the main model itself kept (alpha >= 128): hiding is only for
+    # faint smears, and for backdrop-coloured blobs found above.
+    keep_old |= (model_alpha[c] >= 128) & ~bg_removed
     new = np.where(keep_old, np.maximum(new, old), new)
     new = np.clip(new + 0.5, 0, 255).astype(np.uint8)
     zone = np.zeros_like(alpha, dtype=bool)
@@ -686,7 +744,8 @@ def _dark_sole_trim(L: np.ndarray, alpha: np.ndarray, alpha_on: int, diag: float
 # ----------------------------------------------------------------------------
 
 def protect_and_inspect(src_rgb: np.ndarray, model_alpha: np.ndarray,
-                        settings: Optional[GuardSettings] = None, second_alpha: Optional[np.ndarray] = None):
+                        settings: Optional[GuardSettings] = None, second_alpha: Optional[np.ndarray] = None,
+                        extra_alpha: Optional[np.ndarray] = None):
     """Return (protected_alpha uint8 HxW, DetailReport, debug dict of masks).
 
     src_rgb      : HxWx3 uint8, the original photo (never modified)
@@ -909,7 +968,8 @@ def protect_and_inspect(src_rgb: np.ndarray, model_alpha: np.ndarray,
     # --- 3d. sole edge refine: whole outsole as one clean shape --------------
     if s.refine_sole_edge and s.restore_dropped and second_alpha is not None:
         try:
-            res = _sole_edge_refine(lab, alpha, alpha_in, np.asarray(second_alpha, np.uint8), shadow_like, s.alpha_on)
+            res = _sole_edge_refine(lab, alpha, alpha_in, np.asarray(second_alpha, np.uint8), shadow_like, s.alpha_on,
+                                    None if extra_alpha is None else np.asarray(extra_alpha, np.uint8))
         except Exception as exc:  # keep the result of the steps above
             res = None
             rep.metrics["sole_refine_error"] = str(exc)

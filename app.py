@@ -87,10 +87,34 @@ def _lean_onnx_options():
     opts.enable_mem_pattern = False
     return opts
 
+MAIN_MODEL = "u2net"
+
 @st.cache_resource(show_spinner="Loading the background-removal model…")
 def get_removal_session():
+    # Online copy: U2-Net as main model to fit the free hosting memory. The laptop
+    # uses BiRefNet (set MAIN_MODEL = "birefnet-general-lite" here if the host has the memory).
+    from rembg import new_session
+    try:
+        return new_session(MAIN_MODEL, sess_opts=_lean_onnx_options())
+    except Exception:
+        return new_session("u2net", sess_opts=_lean_onnx_options())
+
+@st.cache_resource(show_spinner="Loading the third check model…")
+def get_extra_session():
     from rembg import new_session
     return new_session("u2net", sess_opts=_lean_onnx_options())
+
+def extra_opinion_alpha(src_np):
+    if MAIN_MODEL == "u2net":
+        return None
+    from rembg import remove
+    try:
+        res = remove(Image.fromarray(src_np, mode="RGB"), session=get_extra_session())
+        if isinstance(res, bytes):
+            res = Image.open(io.BytesIO(res))
+        return np.array(res.convert("RGBA").getchannel("A"), dtype=np.uint8)
+    except Exception:
+        return None
 
 @st.cache_resource(show_spinner="Loading the detail-check model…")
 def get_detail_session():
@@ -168,7 +192,8 @@ def make_cutout(raw: bytes, padding_percent: int, output_size: int, protect_deta
     if protect_details:
         try:
             protected, detail_report, dbg = sdg.protect_and_inspect(src_np, alpha,
-                                                                    second_alpha=second_opinion_alpha(src_np))
+                                                                    second_alpha=second_opinion_alpha(src_np),
+                                                                    extra_alpha=extra_opinion_alpha(src_np))
             detail_overlay = sdg.overlay_image(src_np, protected, dbg)
             detail_overlay.thumbnail((1000, 1000))
             alpha = protected

@@ -340,7 +340,7 @@ MAX_SOLE_BLEND_SHARE = 0.10
 # When at least this share of the band inside the lower outline is white / pale,
 # the shoe counts as having a white sole. The background is then a neutral grey
 # at least SOLE_L_GAP lightness units darker than the sole.
-PALE_SOLE_RIM_SHARE = 0.18
+PALE_SOLE_RIM_SHARE = 0.12
 PALE_EDGE_SHARE = 0.12  # share of white / very light pixels on the whole outline that counts as "has white parts"
 SOLE_L_GAP = 15.0
 MAX_UPPER_BLEND_ON_GREY = 0.15
