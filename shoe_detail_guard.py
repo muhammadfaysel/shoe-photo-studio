@@ -1,0 +1,567 @@
+"""
+Shoe-detail protection and detection for Shoe Photo Studio.
+
+What this module does
+---------------------
+It sits between the background-removal model (U^2-Net via rembg) and the
+final cutout. It receives the ORIGINAL photo pixels and the model's alpha mask,
+and returns:
+
+  1. a protected alpha mask, and
+  2. a per-image DetailReport listing everything that looks risky.
+
+Hard rule: this module NEVER changes, paints, blurs, inpaints or invents RGB
+shoe pixels. The only thing it may change is the alpha (visibility) mask, and
+only in two evidence-based ways:
+
+  * make original pixels visible again when they clearly differ from the
+    studio background and are attached to / enclosed by the shoe
+    (e.g. a white sole the model faded out on a grey backdrop, or a hole the
+    model punched in the upper), and
+  * hide tiny specks that are detached from the shoe AND match the
+    background colour.
+
+Anything uncertain is left as the model produced it and reported with
+severity "review", so the photo cannot be auto-approved.
+
+Only numpy, Pillow and scipy are needed; scipy is already installed with rembg.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from typing import Optional
+
+import numpy as np
+from PIL import Image
+from scipy import ndimage as ndi
+
+REVIEW = "review"
+INFO = "info"
+
+# Flag codes (stable strings, safe to use in CSVs and in QC logic)
+NO_FOREGROUND = "NO_FOREGROUND"
+FOREGROUND_TOO_SMALL = "FOREGROUND_TOO_SMALL"
+FOREGROUND_TOO_LARGE = "FOREGROUND_TOO_LARGE"
+POSSIBLE_REMOVED_PART = "POSSIBLE_REMOVED_PART"
+RESTORED_DROPPED_PIXELS = "RESTORED_DROPPED_PIXELS"
+INTERIOR_HOLE_RESTORED = "INTERIOR_HOLE_RESTORED"
+SEMI_TRANSPARENT_SHOE = "SEMI_TRANSPARENT_SHOE"
+LOW_CONTRAST_OUTLINE = "LOW_CONTRAST_OUTLINE"
+WHITE_SOLE_LOW_CONTRAST = "WHITE_SOLE_LOW_CONTRAST"
+BACKGROUND_FRAGMENT = "BACKGROUND_FRAGMENT"
+DETACHED_OBJECT = "DETACHED_OBJECT"
+SPECKS_REMOVED = "SPECKS_REMOVED"
+ATTACHED_BACKGROUND = "ATTACHED_BACKGROUND"
+SHADOW_INCLUDED = "SHADOW_INCLUDED"
+TOUCHES_FRAME = "TOUCHES_FRAME"
+BUSY_BACKGROUND = "BUSY_BACKGROUND"
+
+
+@dataclass
+class Flag:
+    code: str
+    severity: str          # "review" or "info"
+    message: str
+    pixels: int = 0
+    bbox: Optional[tuple] = None   # (left, top, right, bottom) in source coords
+
+
+@dataclass
+class DetailReport:
+    status_hint: str = "PASS"      # PASS / REVIEW / FAILED (a hint for the QC step)
+    flags: list = field(default_factory=list)
+    metrics: dict = field(default_factory=dict)
+
+    def add(self, code, severity, message, pixels=0, bbox=None):
+        self.flags.append(Flag(code, severity, message, int(pixels), bbox))
+
+    @property
+    def review_flags(self):
+        return [f for f in self.flags if f.severity == REVIEW]
+
+    def summary(self) -> str:
+        if not self.flags:
+            return "No detail issues detected (visual check still required)."
+        return "; ".join(f.message for f in self.flags)
+
+    def codes(self) -> str:
+        return ";".join(f.code for f in self.flags)
+
+    def to_dict(self):
+        return asdict(self)
+
+
+@dataclass
+class GuardSettings:
+    restore_dropped: bool = True       # re-show clearly-shoe original pixels the model hid
+    remove_bg_specks: bool = True      # hide tiny detached background-coloured specks
+    alpha_on: int = 128                # alpha >= this counts as "shoe" for analysis
+    min_contrast: float = 6.0          # minimum colour difference (Delta E) that counts as distinct
+    review_area_frac: float = 0.002    # region >= 0.2% of shoe area is worth a review flag
+    low_contrast_outline_frac: float = 0.15
+
+
+# ----------------------------------------------------------------------------
+# Colour helpers
+# ----------------------------------------------------------------------------
+
+def _srgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    c = rgb.astype(np.float32) / 255.0
+    c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    m = np.array([[0.4124564, 0.3575761, 0.1804375],
+                  [0.2126729, 0.7151522, 0.0721750],
+                  [0.0193339, 0.1191920, 0.9503041]], dtype=np.float32)
+    xyz = c @ m.T
+    xyz /= np.array([0.95047, 1.0, 1.08883], dtype=np.float32)
+    eps = 216 / 24389
+    k = 24389 / 27
+    f = np.where(xyz > eps, np.cbrt(xyz), (k * xyz + 16) / 116)
+    L = 116 * f[..., 1] - 16
+    a = 500 * (f[..., 0] - f[..., 1])
+    b = 200 * (f[..., 1] - f[..., 2])
+    return np.stack([L, a, b], axis=-1)
+
+
+def _fit_background(lab: np.ndarray, bg_mask: np.ndarray) -> np.ndarray:
+    """Smooth per-pixel background estimate (quadratic surface per Lab channel).
+
+    Handles lighting gradients / vignetting on a studio sweep. Uses only pixels
+    the model already called background, away from the shoe.
+    """
+    h, w, _ = lab.shape
+    ys, xs = np.nonzero(bg_mask)
+    if len(ys) < 50:
+        med = np.median(lab.reshape(-1, 3), axis=0)
+        return np.broadcast_to(med, lab.shape).copy()
+    if len(ys) > 40000:
+        sel = np.random.default_rng(0).choice(len(ys), 40000, replace=False)
+        ys, xs = ys[sel], xs[sel]
+    yn, xn = ys / h - 0.5, xs / w - 0.5
+    A = np.stack([np.ones_like(xn), xn, yn, xn * xn, yn * yn, xn * yn], axis=1)
+    vals = lab[ys, xs]
+    coef = np.zeros((6, 3), dtype=np.float64)
+    for ch in range(3):
+        v = vals[:, ch]
+        c, *_ = np.linalg.lstsq(A, v, rcond=None)
+        # one robust re-fit, dropping the worst 10% residuals
+        r = np.abs(A @ c - v)
+        keep = r <= np.percentile(r, 90)
+        if keep.sum() > 20:
+            c, *_ = np.linalg.lstsq(A[keep], v[keep], rcond=None)
+        coef[:, ch] = c
+    # Evaluate the surface without building a full-size (H x W x 6) float64 basis:
+    # identical values, far less memory on large camera photos.
+    yv = (np.arange(h, dtype=np.float64) / h - 0.5)[:, None]
+    xv = (np.arange(w, dtype=np.float64) / w - 0.5)[None, :]
+    out = np.empty((h, w, 3), dtype=np.float32)
+    for ch in range(3):
+        c = coef[:, ch]
+        out[..., ch] = c[0] + c[1] * xv + c[2] * yv + c[3] * xv * xv + c[4] * yv * yv + c[5] * xv * yv
+    return out
+
+
+# ----------------------------------------------------------------------------
+# Mask helpers
+# ----------------------------------------------------------------------------
+
+def _disk(r: int) -> np.ndarray:
+    r = max(1, int(r))
+    y, x = np.ogrid[-r:r + 1, -r:r + 1]
+    return (x * x + y * y) <= r * r
+
+
+def _dilate_disk(mask: np.ndarray, r) -> np.ndarray:
+    """Same result as ndi.binary_dilation(mask, structure=_disk(r)), but its cost
+    does not grow with the radius (large photos need large radii)."""
+    r = max(1, int(r))
+    if not mask.any():
+        return np.zeros_like(mask, dtype=bool)
+    return ndi.distance_transform_edt(~mask) <= r
+
+
+def _erode_disk(mask: np.ndarray, r) -> np.ndarray:
+    """Same result as ndi.binary_erosion(mask, structure=_disk(r)) (outside the
+    photo counts as background), with a cost that does not grow with the radius."""
+    r = max(1, int(r))
+    padded = np.pad(mask, 1, constant_values=False)
+    return (ndi.distance_transform_edt(padded) > r)[1:-1, 1:-1]
+
+
+def _bbox(mask: np.ndarray):
+    ys, xs = np.nonzero(mask)
+    if len(ys) == 0:
+        return None
+    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+
+def _components(mask: np.ndarray):
+    lab, n = ndi.label(mask, structure=np.ones((3, 3), bool))
+    if n == 0:
+        return lab, n, np.array([], dtype=np.int64)
+    sizes = ndi.sum(np.ones_like(lab), lab, index=np.arange(1, n + 1)).astype(np.int64)
+    return lab, n, sizes
+
+
+# ----------------------------------------------------------------------------
+# Main entry point
+# ----------------------------------------------------------------------------
+
+def protect_and_inspect(src_rgb: np.ndarray, model_alpha: np.ndarray,
+                        settings: Optional[GuardSettings] = None):
+    """Return (protected_alpha uint8 HxW, DetailReport, debug dict of masks).
+
+    src_rgb      : HxWx3 uint8, the original photo (never modified)
+    model_alpha  : HxW uint8, alpha from the background-removal model
+    """
+    s = settings or GuardSettings()
+    rep = DetailReport()
+    src_rgb = np.asarray(src_rgb)
+    alpha_in = np.asarray(model_alpha).astype(np.uint8)
+    alpha = alpha_in.copy()
+    h, w = alpha.shape
+    debug = {}
+
+    fg = alpha >= s.alpha_on
+    if not fg.any():
+        rep.add(NO_FOREGROUND, REVIEW, "The model found no shoe in this photo.")
+        rep.status_hint = "FAILED"
+        return alpha, rep, debug
+
+    # --- main shoe = largest component plus any big companion parts ---------
+    comp, n, sizes = _components(fg)
+    largest = sizes.max()
+    main_ids = [i + 1 for i, sz in enumerate(sizes) if sz >= 0.10 * largest]
+    main = np.isin(comp, main_ids)
+    shoe_area = int(main.sum())
+    bb = _bbox(main)
+    diag = float(np.hypot(bb[2] - bb[0], bb[3] - bb[1]))
+    rep.metrics.update(image_size=f"{w}x{h}", shoe_area_px=shoe_area,
+                       shoe_area_frac=round(shoe_area / (h * w), 4),
+                       shoe_bbox=bb, model_components=int(n))
+
+    if shoe_area < 0.01 * h * w:
+        rep.add(FOREGROUND_TOO_SMALL, REVIEW,
+                f"Detected shoe covers only {100 * shoe_area / (h * w):.1f}% of the photo; the model may have missed most of it.",
+                shoe_area, bb)
+    if shoe_area > 0.92 * h * w:
+        rep.add(FOREGROUND_TOO_LARGE, REVIEW,
+                "Almost the whole photo was kept; background removal probably failed.", shoe_area, bb)
+
+    review_px = max(40, int(s.review_area_frac * shoe_area))
+
+    def size(px):  # human-readable size relative to the shoe
+        share = 100.0 * px / max(1, shoe_area)
+        return f"an area of {share:.1f}% of the shoe" if share >= 0.1 else f"a small area ({px} px)"
+
+    # --- background model ----------------------------------------------------
+    lab = _srgb_to_lab(src_rgb)
+    far_from_shoe = ~_dilate_disk(alpha >= 16, max(3, diag * 0.02))
+    bg_est = _fit_background(lab, far_from_shoe)
+    dlab = lab - bg_est
+    dE = np.sqrt((dlab ** 2).sum(-1))
+    if far_from_shoe.sum() > 50:
+        noise = float(np.percentile(dE[far_from_shoe], 95))
+    else:
+        noise = 10.0
+    T = max(s.min_contrast, 2.5 * noise)
+    rep.metrics.update(bg_lab=[round(float(v), 1) for v in np.median(bg_est.reshape(-1, 3), 0)],
+                       bg_noise_dE=round(noise, 2), contrast_threshold_dE=round(T, 2))
+    busy = noise > 12
+    if busy:
+        rep.add(BUSY_BACKGROUND, REVIEW,
+                f"Background is busy or patterned (variation dE {noise:.0f}), so the automatic edge checks cannot tell "
+                "shoe from background here. Check the whole outline by eye (shoe tree, second shoe, props, reflections).")
+
+    # shadow-like: darker than the backdrop with little hue/chroma change
+    dL = dlab[..., 0]
+    dchroma = np.sqrt(dlab[..., 1] ** 2 + dlab[..., 2] ** 2)
+    shadow_like = (dL < -T * 0.5) & (dchroma < np.maximum(6.0, 0.35 * np.abs(dL))) & (dE < 40)
+    # cast shadows sit at / under the lower part of the shoe; elsewhere a darker
+    # neutral tone is more likely a grey/black shoe on a lighter backdrop
+    shadow_zone = np.zeros_like(fg)
+    shadow_zone[bb[1] + int(0.6 * (bb[3] - bb[1])):, :] = True
+    shadow_like &= shadow_zone
+    distinct = (dE > T) & ~shadow_like
+    strong = (dE > 2 * T) & ~shadow_like
+    bg_like = dE <= T
+
+    # local texture: shoe material/stitching shows detail, plain backdrop does not
+    Lc = lab[..., 0]
+    mean = ndi.uniform_filter(Lc, 5)
+    sq = ndi.uniform_filter(Lc * Lc, 5)
+    local_std = np.sqrt(np.clip(sq - mean * mean, 0, None))
+    bg_std = float(np.percentile(local_std[far_from_shoe], 95)) if far_from_shoe.sum() > 50 else 2.0
+    textured = local_std > max(2.0, 2.0 * bg_std)
+
+    restored = np.zeros_like(fg)
+
+    # --- 1. holes inside the shoe -------------------------------------------
+    filled = ndi.binary_fill_holes(main)
+    holes = filled & ~main
+    hl, hn, hsizes = _components(holes)
+    genuine_gaps = 0
+    hole_restored_px = 0
+    for i in range(hn):
+        region = hl == i + 1
+        if np.median(dE[region]) > T and not shadow_like[region].mean() > 0.5:
+            # enclosed by shoe and not background-coloured => model punched a hole in the shoe
+            if s.restore_dropped:
+                alpha[region] = 255
+                restored |= region
+            hole_restored_px += int(hsizes[i])
+        else:
+            genuine_gaps += 1  # e.g. gap between laces / heel loop showing backdrop
+    rep.metrics.update(enclosed_gaps_kept=genuine_gaps, interior_hole_px=hole_restored_px)
+    if hole_restored_px:
+        sev = REVIEW if hole_restored_px >= review_px else INFO
+        verb = "restored from the original photo" if s.restore_dropped else "NOT restored (restore is off)"
+        rep.add(INTERIOR_HOLE_RESTORED, sev,
+                f"Model removed {size(hole_restored_px)} inside the shoe that are not backdrop colour; {verb}.",
+                hole_restored_px, _bbox(holes & distinct))
+
+    # --- 2. semi-transparent areas inside the shoe ---------------------------
+    silhouette = ndi.binary_fill_holes(alpha >= 64) & ndi.binary_dilation(filled, structure=_disk(2))
+    interior = ndi.binary_erosion(silhouette, structure=_disk(2))
+    partial = interior & (alpha < 250) & ~holes
+    solidify = partial & (distinct | textured)
+    if s.restore_dropped:
+        alpha[solidify] = 255
+        restored |= solidify
+    ambiguous_partial = partial & ~solidify
+    amb_px = int(ambiguous_partial.sum())
+    rep.metrics.update(solidified_px=int(solidify.sum()), ambiguous_semi_transparent_px=amb_px)
+    if amb_px >= review_px:
+        rep.add(SEMI_TRANSPARENT_SHOE, REVIEW,
+                f"Inside the shoe, {size(amb_px)} is partly transparent and matches the backdrop colour "
+                "(often a white sole or pale edge); left as the model made it.",
+                amb_px, _bbox(ambiguous_partial))
+
+    # --- 3. shoe parts the model removed (attached to the shoe edge) ---------
+    fg_now = alpha >= s.alpha_on
+    band_r = max(3, int(diag * 0.03))
+    band = _dilate_disk(fg_now, band_r) & ~fg_now
+    cand = band & distinct & (alpha < s.alpha_on)
+    cl, cn, csizes = _components(cand)
+    # only parts attached to the MAIN shoe (not to detached debris)
+    comp_m, n_m, sizes_m = _components(fg_now)
+    main_m = np.isin(comp_m, [i + 1 for i, sz in enumerate(sizes_m) if sz >= 0.10 * sizes_m.max()])
+    touching = ndi.binary_dilation(main_m, structure=np.ones((3, 3), bool))
+    # ignore the model's normal soft anti-aliased edge: a real missing part
+    # reaches well beyond the outline
+    beyond_edge = ~ndi.binary_dilation(fg_now, structure=_disk(3))
+    dropped_total = 0
+    restored_total = 0
+    dropped_mask = np.zeros_like(fg)
+    for i in range(cn):
+        if csizes[i] < 12:
+            continue
+        region = cl == i + 1
+        if not (region & touching).any():
+            continue
+        if int((region & beyond_edge).sum()) < 12:
+            continue
+        dropped_total += int(csizes[i])
+        dropped_mask |= region
+        # strong evidence: clearly not backdrop AND textured (stitching/material),
+        # and not sitting on the image border (props / table edges)
+        strong_frac = float(strong[region].mean())
+        tex_frac = float(textured[region].mean())
+        on_border = region[0, :].any() or region[-1, :].any() or region[:, 0].any() or region[:, -1].any()
+        # partial evidence from the model itself: it half-kept this area (e.g. faded white sole)
+        model_partial = float(np.median(alpha[region])) >= 32
+        clear = (strong_frac > 0.6 and tex_frac > 0.2) or (model_partial and float(distinct[region].mean()) > 0.8)
+        if s.restore_dropped and clear and not on_border and csizes[i] <= 0.15 * shoe_area:
+            alpha[region] = 255
+            restored |= region
+            restored_total += int(csizes[i])
+    unresolved = dropped_total - restored_total
+    rep.metrics.update(dropped_candidate_px=dropped_total, dropped_restored_px=restored_total)
+    if unresolved >= review_px:
+        rep.add(POSSIBLE_REMOVED_PART, REVIEW,
+                f"Next to the shoe edge, {size(unresolved)} differs from the backdrop but was removed by the model "
+                "(possible missing sole, lace, strap or edge).",
+                unresolved, _bbox(dropped_mask & (alpha < s.alpha_on)))
+    if restored_total:
+        rep.add(RESTORED_DROPPED_PIXELS, REVIEW if restored_total >= review_px else INFO,
+                f"Re-showed {size(restored_total)} of the original photo that the model had removed at the shoe edge; check it belongs to the shoe.",
+                restored_total, _bbox(restored & dropped_mask))
+
+    # --- 4. detached pieces: fragments or specks -----------------------------
+    fg_now = alpha >= s.alpha_on
+    comp, n, sizes = _components(fg_now)
+    main_now = np.isin(comp, [i + 1 for i, sz in enumerate(sizes) if sz >= 0.10 * sizes.max()]) if n else fg_now
+    speck_px = 0
+    frag_bg_px = 0
+    frag_obj_px = 0
+    frag_bg_mask = np.zeros_like(fg)
+    frag_obj_mask = np.zeros_like(fg)
+    if n:
+        dist_to_main = ndi.distance_transform_edt(~main_now)
+        for i in range(n):
+            region = comp == i + 1
+            if (region & main_now).any():
+                continue
+            sz = int(sizes[i])
+            bgish = float(np.median(dE[region])) <= T or float(shadow_like[region].mean()) > 0.5
+            far = float(dist_to_main[region].min()) > 0.02 * diag
+            if bgish and far and sz < 0.001 * shoe_area and s.remove_bg_specks:
+                alpha[region] = 0
+                speck_px += sz
+            elif bgish:
+                frag_bg_px += sz
+                frag_bg_mask |= region
+            else:
+                frag_obj_px += sz
+                frag_obj_mask |= region
+    if speck_px:
+        rep.add(SPECKS_REMOVED, INFO, f"Hid {size(speck_px)} of tiny detached backdrop specks.", speck_px)
+    if frag_bg_px >= max(20, review_px // 4):
+        rep.add(BACKGROUND_FRAGMENT, REVIEW,
+                f"Backdrop-coloured fragments ({size(frag_bg_px)}) remain away from the shoe.",
+                frag_bg_px, _bbox(frag_bg_mask))
+    if frag_obj_px >= max(20, review_px // 4):
+        rep.add(DETACHED_OBJECT, REVIEW,
+                f"Separate pieces ({size(frag_obj_px)}) were kept that are not joined to the shoe "
+                "(could be a lace end, tag, prop or debris).",
+                frag_obj_px, _bbox(frag_obj_mask))
+
+    # --- 5. background stuck to the shoe & cast shadow -----------------------
+    fg_now = alpha >= s.alpha_on
+    edge_zone = fg_now & ~_erode_disk(fg_now, max(2, int(diag * 0.01)))
+    stuck = fg_now & bg_like & ~textured & ~restored
+    sl, sn, ssizes = _components(stuck)
+    attached_px = 0
+    attached_mask = np.zeros_like(fg)
+    for i in range(sn):
+        if ssizes[i] < review_px:
+            continue
+        region = sl == i + 1
+        if (region & edge_zone).any():
+            attached_px += int(ssizes[i])
+            attached_mask |= region
+    if attached_px:
+        rep.add(ATTACHED_BACKGROUND, REVIEW,
+                f"At the shoe edge, {size(attached_px)} looks like plain backdrop "
+                "(leftover background, or a white/pale shoe part with almost no contrast).",
+                attached_px, _bbox(attached_mask))
+
+    shadow_kept = fg_now & shadow_like & ~textured & ~_erode_disk(fg_now, max(4, int(diag * 0.04)))
+    shl, shn, shsizes = _components(shadow_kept)
+    shadow_px = 0
+    shadow_mask = np.zeros_like(fg)
+    for i in range(shn):
+        if shsizes[i] < review_px:
+            continue
+        region = shl == i + 1
+        if (region & edge_zone).any():
+            shadow_px += int(shsizes[i])
+            shadow_mask |= region
+    if shadow_px:
+        rep.add(SHADOW_INCLUDED, REVIEW,
+                f"At the shoe edge, {size(shadow_px)} looks like cast shadow rather than shoe.",
+                shadow_px, _bbox(shadow_mask))
+
+    # --- 6. outline contrast, white sole check -------------------------------
+    outline = fg_now & ~ndi.binary_erosion(fg_now, structure=np.ones((3, 3), bool))
+    inner = ndi.binary_erosion(fg_now, structure=_disk(3)) & ~ndi.binary_erosion(fg_now, structure=_disk(6))
+    # contrast of the shoe just inside the outline vs the backdrop model
+    inner_dE = np.where(inner, dE, np.nan)
+    near_inner = ndi.maximum_filter(np.nan_to_num(inner_dE, nan=-1), size=9)
+    low = outline & (near_inner >= 0) & (near_inner < T)
+    outline_px = int(outline.sum())
+    low_frac = float(low.sum()) / max(1, outline_px)
+    rep.metrics.update(low_contrast_outline_frac=round(low_frac, 3))
+    if low_frac >= s.low_contrast_outline_frac:
+        rep.add(LOW_CONTRAST_OUTLINE, REVIEW,
+                f"{100 * low_frac:.0f}% of the shoe outline barely differs from the backdrop; edges there are uncertain.",
+                int(low.sum()), _bbox(low))
+
+    bb2 = _bbox(fg_now) or bb
+    sole_band = np.zeros_like(fg)
+    y_sole = bb2[1] + int(0.75 * (bb2[3] - bb2[1]))
+    sole_band[y_sole:bb2[3], bb2[0]:bb2[2]] = True
+    sole_px = fg_now & sole_band
+    Lv, chroma = lab[..., 0], np.sqrt(lab[..., 1] ** 2 + lab[..., 2] ** 2)
+    white = (Lv > 80) & (chroma < 12)
+    white_sole_frac = float((sole_px & white).sum()) / max(1, int(sole_px.sum()))
+    bg_L = float(np.median(bg_est[..., 0]))
+    sole_outline = outline & sole_band
+    sole_low = float((low & sole_band).sum()) / max(1, int(sole_outline.sum()))
+    rep.metrics.update(white_sole_frac=round(white_sole_frac, 3), backdrop_L=round(bg_L, 1),
+                       sole_low_contrast_frac=round(sole_low, 3))
+    if white_sole_frac > 0.25 and bg_L > 75 and sole_low > 0.15:
+        rep.add(WHITE_SOLE_LOW_CONTRAST, REVIEW,
+                f"White/pale sole on a light backdrop: {100 * sole_low:.0f}% of the sole outline has almost no contrast, "
+                "so sole edges cannot be confirmed automatically.",
+                int((low & sole_band).sum()), _bbox(low & sole_band))
+
+    # --- 7. frame edges --------------------------------------------------------
+    edges = {"top": fg_now[0, :].sum(), "bottom": fg_now[-1, :].sum(),
+             "left": fg_now[:, 0].sum(), "right": fg_now[:, -1].sum()}
+    touched = [k for k, v in edges.items() if v > 3]
+    if touched:
+        rep.add(TOUCHES_FRAME, REVIEW,
+                f"Shoe touches the photo edge ({', '.join(touched)}); part of the shoe may be outside the frame.")
+
+    # On a busy backdrop the colour-contrast checks below compare the shoe with a
+    # background model that does not fit, and flag most of the shoe (seen on real
+    # room photos: "plain backdrop" over a black shoe). Their messages are dropped
+    # and replaced by BUSY_BACKGROUND, which already forces REVIEW. Mask decisions
+    # are not affected: this only changes which messages are shown.
+    if busy:
+        noisy = (ATTACHED_BACKGROUND, LOW_CONTRAST_OUTLINE, SHADOW_INCLUDED, WHITE_SOLE_LOW_CONTRAST)
+        rep.flags = [f for f in rep.flags if f.code not in noisy]
+        attached_mask = np.zeros_like(fg); shadow_mask = np.zeros_like(fg); low = np.zeros_like(fg)
+
+    rep.metrics["restored_total_px"] = int(restored.sum())
+    rep.metrics["alpha_changed_px"] = int((alpha != alpha_in).sum())
+
+    if any(f.code in (NO_FOREGROUND,) for f in rep.flags):
+        rep.status_hint = "FAILED"
+    elif rep.review_flags:
+        rep.status_hint = "REVIEW"
+    else:
+        rep.status_hint = "PASS"
+
+    debug.update(restored=restored, dropped=dropped_mask & (alpha < s.alpha_on),
+                 ambiguous=ambiguous_partial, frag=frag_bg_mask | frag_obj_mask,
+                 attached=attached_mask, shadow=shadow_mask, low_outline=low)
+    return alpha, rep, debug
+
+
+def overlay_image(src_rgb: np.ndarray, alpha: np.ndarray, debug: dict) -> Image.Image:
+    """Review overlay on the ORIGINAL photo (for display only, never exported).
+
+    grey   = what was removed as background
+    cyan   = original pixels made visible again by detail protection
+    red    = possible removed shoe parts (still hidden)
+    magenta= semi-transparent, backdrop-coloured areas inside the shoe
+    orange = detached fragments / objects kept
+    yellow = backdrop-like or shadow areas kept at the edge, low-contrast outline
+    """
+    base = np.asarray(src_rgb).astype(np.float32).copy()
+    removed = alpha < 128
+    base[removed] = base[removed] * 0.35 + np.array([128, 128, 128]) * 0.65
+    colours = [("low_outline", (255, 220, 0)), ("attached", (255, 220, 0)), ("shadow", (255, 220, 0)),
+               ("frag", (255, 140, 0)), ("ambiguous", (230, 0, 230)), ("dropped", (255, 0, 0)),
+               ("restored", (0, 220, 255))]
+    for key, col in colours:
+        m = debug.get(key)
+        if m is None or not m.any():
+            continue
+        if key == "low_outline":
+            m = ndi.binary_dilation(m, structure=_disk(2))
+        base[m] = base[m] * 0.3 + np.array(col) * 0.7
+    return Image.fromarray(np.clip(base, 0, 255).astype(np.uint8), "RGB")
+
+
+def analyze(src_rgb: np.ndarray, alpha: np.ndarray, settings: Optional[GuardSettings] = None) -> DetailReport:
+    """Detection only: report on an existing alpha without returning a changed mask.
+
+    Used by the QC step. Pass the alpha that will actually be exported.
+    """
+    s = settings or GuardSettings()
+    s = GuardSettings(**{**asdict(s), "restore_dropped": False, "remove_bg_specks": False})
+    _, report, _ = protect_and_inspect(src_rgb, alpha, s)
+    return report
