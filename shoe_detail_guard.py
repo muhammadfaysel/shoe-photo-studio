@@ -368,6 +368,12 @@ def _sole_rescue(lab: np.ndarray, shadow_like: np.ndarray, alpha: np.ndarray,
 
 REFINE_MAX_PIXELS = 700_000  # the sole-zone crop is solved at most this big (speed / memory)
 REFINE_ZONE_START = 0.40     # sole zone = lower 60% of the shoe (heel counter, midsole, outsole)
+# A piece under the shoe that neither model kept is shown only if it looks like
+# solid outsole rubber in the original photo: dark, even and smooth.
+RUBBER_MAX_L = 15.0          # mean lightness (Lab L, 0-100)
+RUBBER_MAX_L_STD = 10.0      # lightness spread inside the piece
+RUBBER_MAX_TEXTURE = 20.0    # mean edge strength (bubble wrap / reflections are higher)
+RUBBER_MIN_DARK_CONTACT = 0.5  # share of the touching kept shoe that is dark (continuous rubber)
 
 
 def _sole_edge_refine(lab: np.ndarray, alpha: np.ndarray, model_alpha: np.ndarray,
@@ -512,9 +518,35 @@ def _sole_edge_refine(lab: np.ndarray, alpha: np.ndarray, model_alpha: np.ndarra
     added = fgm & ~confc & (Uc < 128)
     if added.any():
         al_, an_, as_ = _components(added)
+        # Texture of the original photo (lightness edges), to tell solid rubber
+        # from bubble wrap, glass reflections, patterned tables and shadows.
+        Lsm = ndi.gaussian_filter(Lc[..., 0].astype(np.float32), 1.0)
+        grad = np.hypot(ndi.sobel(Lsm, 0), ndi.sobel(Lsm, 1))
         for i in range(an_):
             region = al_ == i + 1
             if as_[i] >= 30 and float((Uc[region] >= 8).mean()) < 0.35:
+                fgm &= ~region
+                continue
+            # No guessing: a piece neither model kept is only shown when the
+            # original photo clearly shows solid outsole rubber there: dark AND
+            # smooth (even colour, no pattern). Bubble wrap, reflections on
+            # glass, a table pattern or a soft shadow under a white sole are
+            # textured or not dark enough, so they stay background.
+            Lr = Lc[..., 0][region]
+            solid_rubber = (float(Lr.mean()) < RUBBER_MAX_L and float(Lr.std()) < RUBBER_MAX_L_STD
+                            and float(grad[region].mean()) < RUBBER_MAX_TEXTURE)
+            # ...and it must continue dark rubber that the models DID keep: most
+            # of the shoe it touches is dark too. A dark strip under a white or
+            # pale sole is a contact shadow or reflection, not a hidden outsole.
+            if solid_rubber:
+                touch = _dilate_disk(region, 3) & (Uc >= 128)
+                solid_rubber = bool(touch.any()) and float((Lc[..., 0][touch] < 30).mean()) >= RUBBER_MIN_DARK_CONTACT
+            if _STATS is not None and as_[i] >= 300:
+                _t = _dilate_disk(region, 3) & (Uc >= 128)
+                _STATS.append(("rubber", int(as_[i]), round(float(Lr.mean()), 1), round(float(Lr.std()), 1),
+                               round(float(grad[region].mean()), 1), int(_t.sum()),
+                               round(float((Lc[..., 0][_t] < 30).mean()), 2) if _t.any() else None, solid_rubber))
+            if not solid_rubber:
                 fgm &= ~region
         lb, nl = ndi.label(fgm, structure=np.ones((3, 3), bool))
         ids = np.unique(lb[confc & fgm])
