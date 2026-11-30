@@ -12,6 +12,18 @@ import pandas as pd
 import streamlit as st
 from PIL import Image, ImageOps
 
+# Streamlit Cloud reruns app.py after an update but can keep the OLD copies of
+# our own modules in memory. Reload any of them whose file changed on disk.
+import importlib as _importlib
+import sys as _sys
+for _name in ("shoe_detail_guard", "background_intel", "studio_layout", "quality_control"):
+    _mod = _sys.modules.get(_name)
+    if _mod is not None and getattr(_mod, "__file__", None):
+        _mtime = Path(_mod.__file__).stat().st_mtime
+        if getattr(_mod, "_studio_mtime", None) != _mtime:
+            _importlib.reload(_mod)
+            _mod._studio_mtime = _mtime
+
 import background_intel as bgi
 import shoe_detail_guard as sdg
 import studio_layout
