@@ -36,8 +36,13 @@ st.caption("Batch-process multiple shoes while keeping each shoe's photographs a
 
 @st.cache_resource(show_spinner="Loading the background-removal model…")
 def get_removal_session():
+    import onnxruntime as ort
     from rembg import new_session
-    return new_session("u2net")
+    # Lean ONNX settings: same model and same results, much less memory (free hosting).
+    opts = ort.SessionOptions()
+    opts.enable_cpu_mem_arena = False
+    opts.enable_mem_pattern = False
+    return new_session("u2net", sess_opts=opts)
 
 def image_from_upload(raw: bytes) -> Image.Image:
     img = Image.open(io.BytesIO(raw))
