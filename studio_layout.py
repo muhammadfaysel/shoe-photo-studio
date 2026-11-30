@@ -81,7 +81,7 @@ def shadow_alpha(canvas: Image.Image) -> np.ndarray | None:
     low_np = np.asarray(low).copy()
     low_np[:band_top, :] = 0
     contact = Image.fromarray(low_np).filter(ImageFilter.GaussianBlur(max(2, shift * 2)))
-    s = np.maximum(np.asarray(pool, np.float32) / 255.0 * 0.30,
+    s = np.maximum(np.asarray(pool, np.float32) / 255.0 * 0.42,
                    np.asarray(contact, np.float32) / 255.0 * 0.45)
     return s
 

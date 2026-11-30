@@ -327,7 +327,7 @@ with st.sidebar:
     output_size = st.selectbox("Square output canvas", [2000, 3000], index=0, format_func=lambda x: f"{x} × {x} px")
     padding = st.slider("Clear margin around shoe", min_value=5, max_value=20, value=12, step=1, format="%d%%")
     output_format = st.radio(
-        "Image background / format", OUTPUT_FORMATS, index=0,
+        "Image background / format", OUTPUT_FORMATS, index=OUTPUT_FORMATS.index("Smart Contrast background JPEG"),
         help="Smart Contrast looks at the shoe's upper colour AND sole colour. A dark shoe with a dark sole "
              "stays on white; a white sole gets a darker neutral grey so its edge stands out; an all-white shoe "
              "gets a mid grey. One background is chosen per shoe so its photos match. "

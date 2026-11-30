@@ -323,7 +323,9 @@ def _sole_rescue(lab: np.ndarray, shadow_like: np.ndarray, alpha: np.ndarray,
     some_model = np.maximum(model_alpha, sec) >= 24
     pale = (L >= 66) & (chroma <= 24) & (L - ref[0] >= 5)
     distinct = d >= 10
-    cand = near & ~shadow_like & distinct & (second_says | (pale & some_model))
+    # Where the second model is sure, trust its whole outline (checked piece by
+    # piece below); a per-pixel colour test tears the edge on textured backdrops.
+    cand = near & ((second_says & ~shadow_like) | (pale & some_model & distinct & ~shadow_like))
 
     touching = _dilate_disk(main, 1.5)
     cl, cn, csz = _components(cand)
