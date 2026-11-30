@@ -23,6 +23,38 @@ SUPPORTED = ("jpg", "jpeg", "png", "webp")
 
 st.set_page_config(page_title=APP_TITLE, page_icon="👟", layout="wide")
 
+# ---- Password gate (so only people with the password can use the online link) ----
+# The password lives in studio_password.txt next to this file. Change it there.
+def _password_gate():
+    import hmac
+    pw_file = Path(__file__).with_name("studio_password.txt")
+    try:
+        expected = pw_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        expected = ""
+    if not expected:
+        # Online copy: the password can be set as a Streamlit secret named studio_password.
+        try:
+            expected = str(st.secrets.get("studio_password", "")).strip()
+        except Exception:
+            expected = ""
+    if not expected:
+        return  # no password configured for this copy: open to anyone with the link
+    if st.session_state.get("_studio_ok"):
+        return
+    st.title("👟 Shoe Photo Studio")
+    with st.form("login"):
+        typed = st.text_input("Password", type="password")
+        go = st.form_submit_button("Enter")
+    if go:
+        if hmac.compare_digest(typed.strip().encode(), expected.encode()):
+            st.session_state["_studio_ok"] = True
+            st.rerun()
+        st.error("Wrong password.")
+    st.stop()
+
+_password_gate()
+
 st.markdown("""
 <style>
     .block-container {max-width: 1300px; padding-top: 1.4rem; padding-bottom: 3rem;}
@@ -34,15 +66,35 @@ st.markdown("""
 st.title("👟 Shoe Photo Studio")
 st.caption("Batch-process multiple shoes while keeping each shoe's photographs and product details together.")
 
-@st.cache_resource(show_spinner="Loading the background-removal model…")
-def get_removal_session():
+def _lean_onnx_options():
+    # Lean ONNX settings: same models and identical results, much less memory (free hosting).
     import onnxruntime as ort
-    from rembg import new_session
-    # Lean ONNX settings: same model and same results, much less memory (free hosting).
     opts = ort.SessionOptions()
     opts.enable_cpu_mem_arena = False
     opts.enable_mem_pattern = False
-    return new_session("u2net", sess_opts=opts)
+    return opts
+
+@st.cache_resource(show_spinner="Loading the background-removal model…")
+def get_removal_session():
+    from rembg import new_session
+    return new_session("u2net", sess_opts=_lean_onnx_options())
+
+@st.cache_resource(show_spinner="Loading the detail-check model…")
+def get_detail_session():
+    # Second model (ISNet). Only used as evidence for keeping dark sole edges
+    # (black outsole strip on a white sole) that the main model cuts away.
+    from rembg import new_session
+    return new_session("isnet-general-use", sess_opts=_lean_onnx_options())
+
+def second_opinion_alpha(src_np):
+    from rembg import remove
+    try:
+        res = remove(Image.fromarray(src_np, mode="RGB"), session=get_detail_session())
+        if isinstance(res, bytes):
+            res = Image.open(io.BytesIO(res))
+        return np.array(res.convert("RGBA").getchannel("A"), dtype=np.uint8)
+    except Exception:
+        return None  # detail protection still runs, just without the dark-sole check
 
 def image_from_upload(raw: bytes) -> Image.Image:
     img = Image.open(io.BytesIO(raw))
@@ -102,7 +154,8 @@ def make_cutout(raw: bytes, padding_percent: int, output_size: int, protect_deta
     detail_report, detail_overlay = None, None
     if protect_details:
         try:
-            protected, detail_report, dbg = sdg.protect_and_inspect(src_np, alpha)
+            protected, detail_report, dbg = sdg.protect_and_inspect(src_np, alpha,
+                                                                    second_alpha=second_opinion_alpha(src_np))
             detail_overlay = sdg.overlay_image(src_np, protected, dbg)
             detail_overlay.thumbnail((1000, 1000))
             alpha = protected
@@ -300,6 +353,14 @@ with st.sidebar:
              "or reconstructs shoe pixels. Anything uncertain is flagged for REVIEW."
     )
     st.caption("The shoe is never enlarged. Original RGB pixels are retained under the alpha mask; detail protection only adjusts that mask from evidence in the photo.")
+    # Off by default at the owner's request (29 Nov 2026): no REVIEW labels and no
+    # NEEDS_REVIEW folder; photos export normally. FAILED (real processing errors)
+    # is always kept. The checks still run, so switching this on brings REVIEW back.
+    quality_review = st.toggle(
+        "Quality review", value=False,
+        help="On: photos with a possible problem are marked REVIEW and exported to a NEEDS_REVIEW folder. "
+             "Off: no REVIEW marks; every photo that processed is exported normally. FAILED photos are always shown."
+    )
 
 suggested, all_have_exif = suggest_groups(records, gap_minutes)
 if "last_upload_signature" not in st.session_state or st.session_state.last_upload_signature != tuple(r["key"] for r in records):
@@ -419,7 +480,8 @@ if st.button("Process All Shoes", type="primary", disabled=bool(missing_groups))
                         qc["status"] = QC_REVIEW
                 elif detail_report is not None:
                     for flag in detail_report.flags:
-                        if flag.code in (sdg.RESTORED_DROPPED_PIXELS, sdg.INTERIOR_HOLE_RESTORED) and flag.severity == sdg.REVIEW:
+                        if flag.code in (sdg.RESTORED_DROPPED_PIXELS, sdg.INTERIOR_HOLE_RESTORED,
+                                         sdg.DARK_TRIM_RESTORED) and flag.severity == sdg.REVIEW:
                             qc["reasons"].append(flag.message)
                             if qc["status"] == QC_PASS:
                                 qc["status"] = QC_REVIEW
@@ -459,7 +521,12 @@ st.subheader("5. Review processed photographs")
 
 def qc_of(result) -> dict:
     # Results made before quality control existed are treated as unchecked.
-    return result.get("qc") or {"status": QC_REVIEW, "reasons": ["Not quality-checked. Process again."], "metrics": {}}
+    q = result.get("qc") or {"status": QC_REVIEW, "reasons": ["Not quality-checked. Process again."], "metrics": {}}
+    if not quality_review and q["status"] == QC_REVIEW:
+        # Quality review switched off: show and export as a normal photo.
+        # The stored result is untouched, so turning the switch on restores REVIEW.
+        return {**q, "status": QC_PASS, "reasons": [], "review_hidden": True}
+    return q
 
 
 qc_counts = {QC_PASS: 0, QC_REVIEW: 0, QC_FAILED: 0}
@@ -475,13 +542,20 @@ for rec in display_records:
             "Filename": rec["filename"],
             "Notes": " | ".join(q["reasons"]),
         })
-if status_rows:
+if status_rows and quality_review:
     m1, m2, m3 = st.columns(3)
     m1.metric(f"{QC_ICON[QC_PASS]} PASS", qc_counts[QC_PASS], help=QC_MEANING[QC_PASS])
     m2.metric(f"{QC_ICON[QC_REVIEW]} REVIEW", qc_counts[QC_REVIEW], help=QC_MEANING[QC_REVIEW])
     m3.metric(f"{QC_ICON[QC_FAILED]} FAILED", qc_counts[QC_FAILED], help=QC_MEANING[QC_FAILED])
     st.caption("PASS means no obvious issue was found, not that the photo is approved. Every photo still needs a visual check; REVIEW photos need a careful one.")
     show_filter = st.radio("Show", ["All", "REVIEW and FAILED only"], horizontal=True, key="qc_filter")
+elif status_rows:
+    m1, m2 = st.columns(2)
+    m1.metric(f"{QC_ICON[QC_PASS]} PASS", qc_counts[QC_PASS], help="Processed and ready to export.")
+    m2.metric(f"{QC_ICON[QC_FAILED]} FAILED", qc_counts[QC_FAILED], help=QC_MEANING[QC_FAILED])
+    st.caption("Quality review is off (see the sidebar). Look at each photo before you publish it.")
+    show_filter = st.radio("Show", ["All", "FAILED only"], horizontal=True, key="qc_filter_basic")
+if status_rows:
     if show_filter != "All":
         status_rows = [r for r in status_rows if not r["Status"].endswith(QC_PASS)]
     st.dataframe(pd.DataFrame(status_rows), hide_index=True, use_container_width=True)
@@ -520,7 +594,8 @@ for group_no in groups:
                 st.image(rec["raw"], caption=f"Original: {rec['filename']}", use_container_width=True)
             with c2:
                 box = {QC_PASS: st.success, QC_REVIEW: st.warning, QC_FAILED: st.error}[q["status"]]
-                box(f"**{QC_ICON[q['status']]} {q['status']}** — {QC_MEANING[q['status']]}"
+                meaning = "Processed." if q.get("review_hidden") or (not quality_review and q["status"] == QC_PASS) else QC_MEANING[q["status"]]
+                box(f"**{QC_ICON[q['status']]} {q['status']}** — {meaning}"
                     + "".join(f"\n- {r}" for r in q["reasons"]))
                 if result.get("image") is None:
                     continue
@@ -564,7 +639,10 @@ else:
     # Only enable a complete export when every uploaded photograph has been processed and every group has details.
     all_processed = all(r["key"] in st.session_state.processed for r in display_records)
     missing_groups = [g for g in groups if str(g) not in st.session_state.metadata_by_group]
-    st.caption("FAILED photos are left out of the ZIP but listed in the CSV. REVIEW photos are placed in a NEEDS_REVIEW subfolder of their shoe folder and marked in the CSV.")
+    if quality_review:
+        st.caption("FAILED photos are left out of the ZIP but listed in the CSV. REVIEW photos are placed in a NEEDS_REVIEW subfolder of their shoe folder and marked in the CSV.")
+    else:
+        st.caption("FAILED photos are left out of the ZIP but listed in the CSV. All other photos go straight into their shoe folder.")
     if not all_processed:
         st.warning(f"{len(records) - processed_count} photograph(s) still need processing. You can retry Process All.")
     elif missing_groups:

@@ -56,6 +56,7 @@ ATTACHED_BACKGROUND = "ATTACHED_BACKGROUND"
 SHADOW_INCLUDED = "SHADOW_INCLUDED"
 TOUCHES_FRAME = "TOUCHES_FRAME"
 BUSY_BACKGROUND = "BUSY_BACKGROUND"
+DARK_TRIM_RESTORED = "DARK_TRIM_RESTORED"
 
 
 @dataclass
@@ -96,6 +97,7 @@ class DetailReport:
 class GuardSettings:
     restore_dropped: bool = True       # re-show clearly-shoe original pixels the model hid
     remove_bg_specks: bool = True      # hide tiny detached background-coloured specks
+    restore_dark_trim: bool = False    # (pixel-only version; off: it cannot tell rubber from shadow) re-show a black outsole strip / design the model cut off a pale sole
     alpha_on: int = 128                # alpha >= this counts as "shoe" for analysis
     min_contrast: float = 6.0          # minimum colour difference (Delta E) that counts as distinct
     review_area_frac: float = 0.002    # region >= 0.2% of shoe area is worth a review flag
@@ -204,15 +206,167 @@ def _components(mask: np.ndarray):
 
 
 # ----------------------------------------------------------------------------
+# Dark sole trim (black outsole edge / stripe on a white sole)
+# ----------------------------------------------------------------------------
+
+def _dark_trim_second_opinion(L: np.ndarray, alpha: np.ndarray, second: np.ndarray,
+                              alpha_on: int, diag: float):
+    """Dark sole trim confirmed by a second model.
+
+    On real photos the dark shadow under a shoe looks almost the same as a black
+    rubber strip, so darkness alone is not enough evidence. A pixel is
+    re-shown only when ALL of these hold:
+      * the main model removed it, but the second model (ISNet, which keeps fine
+        dark detail far better) says it is shoe;
+      * it is dark (black / dark rubber or design);
+      * it lies in a thin band just outside the main outline, in the lower half
+        of the shoe, and is joined to the shoe.
+    The visibility used is the second model's own soft alpha, so the edge is
+    the photo's real edge. RGB pixels are never touched.
+    """
+    fg = alpha >= alpha_on
+    empty = np.zeros_like(fg)
+    if not fg.any() or second.shape != alpha.shape:
+        return empty, np.zeros_like(alpha)
+    bb = _bbox(fg)
+    h = alpha.shape[0]
+    w_max = max(4.0, 0.02 * diag)
+    dist = ndi.distance_transform_edt(~fg)
+    zone = np.zeros_like(fg)
+    zone[bb[1] + int(0.5 * (bb[3] - bb[1])):min(h, bb[3] + int(w_max) + 2), :] = True
+    band = (dist > 0) & (dist <= w_max) & zone
+    cand = band & (second >= alpha_on) & ~fg & (ndi.uniform_filter(L, 3) < 45)
+    touching = _dilate_disk(fg, 1.5)
+    cl, cn, csz = _components(cand)
+    keep = np.zeros_like(fg)
+    for i in range(cn):
+        if csz[i] < 6:
+            continue
+        region = cl == i + 1
+        if (region & touching).any():
+            keep |= region
+    if not keep.any():
+        return empty, np.zeros_like(alpha)
+    # soft outer edge: the second model's partial alpha right around the strip
+    rim = _dilate_disk(keep, 2) & band & (second > alpha) & ~keep
+    region = keep | rim
+    out = np.zeros_like(alpha)
+    out[region] = second[region]
+    out[region] = np.maximum(out[region], alpha[region])
+    return keep, out
+
+
+_STATS = None  # set to a list to collect per-strip measurements (testing only)
+
+
+def _dark_sole_trim(L: np.ndarray, alpha: np.ndarray, alpha_on: int, diag: float):
+    """Find a thin dark strip the model cut off the lower edge of the shoe.
+
+    Evidence needed for every pixel (nothing is guessed or painted):
+      * it is dark (rubber black / dark design), and clearly darker than what
+        lies a little further out from the shoe, so it has a real outer edge
+        (a soft cast shadow or a dark table fades out and fails this test);
+      * it lies within a thin band just outside the model's outline, in the
+        lower half of the shoe (the sole zone);
+      * it is joined to the shoe through other such pixels.
+    Pixels of a strip whose band is mostly dark all the way out (a dark mass,
+    not a thin edge) are left alone.
+
+    Returns (mask of re-shown pixels, uint8 alpha for them). The alpha is
+    graded from the photo's own lightness at the strip's outer edge, so the
+    edge stays as soft as it is in the photo.
+    """
+    h, w = alpha.shape
+    fg = alpha >= alpha_on
+    empty = np.zeros_like(fg)
+    if not fg.any():
+        return empty, np.zeros_like(alpha)
+    bb = _bbox(fg)
+    w_max = max(4.0, 0.015 * diag)           # max strip thickness outside the outline
+    dist, (iy, ix) = ndi.distance_transform_edt(~fg, return_indices=True)
+    band = (dist > 0) & (dist <= w_max) & (alpha < alpha_on)
+    # sole zone: lower half of the shoe, extended a little below it
+    zone = np.zeros_like(fg)
+    zone[bb[1] + int(0.5 * (bb[3] - bb[1])):min(h, bb[3] + int(w_max) + 2), :] = True
+    band &= zone
+    if not band.any():
+        return empty, np.zeros_like(alpha)
+
+    # outward direction = away from the nearest shoe pixel
+    yy, xx = np.nonzero(band)
+    vy, vx = yy - iy[yy, xx], xx - ix[yy, xx]
+    nrm = np.hypot(vy, vx) + 1e-6
+    vy, vx = vy / nrm, vx / nrm
+    # lightest value a little further out (several steps, so a thick strip's
+    # inner pixels still "see" past the strip's outer edge)
+    steps = [max(2.0, w_max * f) for f in (0.25, 0.5, 0.75, 1.0, 1.25)]
+    Ls = ndi.uniform_filter(L, 3)
+    outer = np.full(len(yy), -1.0, dtype=np.float32)
+    for g in steps:
+        sy = np.clip(yy + vy * g, 0, h - 1)
+        sx = np.clip(xx + vx * g, 0, w - 1)
+        outer = np.maximum(outer, ndi.map_coordinates(Ls, [sy, sx], order=1))
+    Lp = L[yy, xx]
+    dark = (Lp < 35) & (outer - Lp >= 18)
+    cand = np.zeros_like(fg)
+    cand[yy[dark], xx[dark]] = True
+
+    # must be joined to the shoe (touching its outline) through candidate pixels
+    touching = _dilate_disk(fg, 1.5)
+    cl, cn, csz = _components(cand)
+    keep = np.zeros_like(fg)
+    outer_full = np.zeros(L.shape, np.float32)
+    outer_full[yy, xx] = outer
+    for i in range(cn):
+        region = cl == i + 1
+        if csz[i] < 6 or not (region & touching).any():
+            continue
+        # a thin edge, not a dark mass: few pixels reach the outer band limit
+        if float((dist[region] > 0.85 * w_max).mean()) > 0.25:
+            continue
+        if _STATS is not None:
+            rL = L[region]
+            _STATS.append(dict(px=int(csz[i]), bbox=_bbox(region), L_med=round(float(np.median(rL)), 1),
+                               L_p90=round(float(np.percentile(rL, 90)), 1), L_std=round(float(rL.std()), 1),
+                               out_med=round(float(np.median(outer_full[region])), 1),
+                               d_p90=round(float(np.percentile(dist[region], 90)), 1),
+                               touch=int((region & touching & ~fg).sum()),
+                               a_med=int(np.median(alpha[region])), a_p75=int(np.percentile(alpha[region], 75)),
+                               a_mean=round(float(alpha[region].mean()), 1)))
+        keep |= region
+    if not keep.any():
+        return empty, np.zeros_like(alpha)
+
+    # Graded alpha from the photo's own lightness: strip core -> 255,
+    # backdrop just outside -> 0. Include a 2 px rim for the soft outer edge.
+    rim = _dilate_disk(keep, 2) & band & ~keep
+    Lcore = float(np.percentile(L[keep], 30))
+    region = keep | rim
+    ry, rx = np.nonzero(region)
+    Lout = outer_full[ry, rx]
+    # rim pixels may not have an outer sample if they failed the dark test;
+    # use the strip's typical outer lightness there
+    Lout = np.where(Lout > 0, Lout, float(np.median(outer_full[keep])))
+    frac = np.clip((Lout - L[ry, rx]) / np.maximum(1.0, Lout - Lcore), 0, 1)
+    out_alpha = np.zeros_like(alpha)
+    out_alpha[ry, rx] = (frac * 255).astype(np.uint8)
+    out_alpha[keep] = np.maximum(out_alpha[keep], 200)
+    shown = out_alpha > alpha
+    return keep | (rim & shown & (out_alpha >= alpha_on)), np.where(shown, out_alpha, 0).astype(np.uint8)
+
+
+# ----------------------------------------------------------------------------
 # Main entry point
 # ----------------------------------------------------------------------------
 
 def protect_and_inspect(src_rgb: np.ndarray, model_alpha: np.ndarray,
-                        settings: Optional[GuardSettings] = None):
+                        settings: Optional[GuardSettings] = None, second_alpha: Optional[np.ndarray] = None):
     """Return (protected_alpha uint8 HxW, DetailReport, debug dict of masks).
 
     src_rgb      : HxWx3 uint8, the original photo (never modified)
     model_alpha  : HxW uint8, alpha from the background-removal model
+    second_alpha : optional HxW uint8 alpha from a second, detail-strong model
+                   (ISNet). Used only as evidence for dark sole trim.
     """
     s = settings or GuardSettings()
     rep = DetailReport()
@@ -371,6 +525,11 @@ def protect_and_inspect(src_rgb: np.ndarray, model_alpha: np.ndarray,
         # partial evidence from the model itself: it half-kept this area (e.g. faded white sole)
         model_partial = float(np.median(alpha[region])) >= 32
         clear = (strong_frac > 0.6 and tex_frac > 0.2) or (model_partial and float(distinct[region].mean()) > 0.8)
+        # When a second model is available, it must agree this area is shoe.
+        # Without this, dark bits of a busy backdrop (bubble wrap) next to the
+        # sole were re-shown as small black dots.
+        if clear and second_alpha is not None and second_alpha.shape == alpha.shape:
+            clear = float((np.asarray(second_alpha)[region] >= s.alpha_on).mean()) >= 0.5
         if s.restore_dropped and clear and not on_border and csizes[i] <= 0.15 * shoe_area:
             alpha[region] = 255
             restored |= region
@@ -386,6 +545,26 @@ def protect_and_inspect(src_rgb: np.ndarray, model_alpha: np.ndarray,
         rep.add(RESTORED_DROPPED_PIXELS, REVIEW if restored_total >= review_px else INFO,
                 f"Re-showed {size(restored_total)} of the original photo that the model had removed at the shoe edge; check it belongs to the shoe.",
                 restored_total, _bbox(restored & dropped_mask))
+
+    # --- 3b. dark sole trim next to a pale sole ------------------------------
+    # White soles often have a black outsole edge, stripe or design along the
+    # bottom. The model tends to cut that dark strip away. It is re-shown here
+    # (alpha only, original pixels) when the evidence is clear.
+    trim = None
+    if second_alpha is not None and s.restore_dropped:
+        trim, trim_alpha = _dark_trim_second_opinion(lab[..., 0], alpha, np.asarray(second_alpha, np.uint8),
+                                                     s.alpha_on, diag)
+    elif s.restore_dark_trim and s.restore_dropped:
+        trim, trim_alpha = _dark_sole_trim(lab[..., 0], alpha, s.alpha_on, diag)
+    if trim is not None:
+        trim_px = int(trim.sum())
+        if trim_px:
+            alpha = np.maximum(alpha, trim_alpha)
+            restored |= trim
+            rep.add(DARK_TRIM_RESTORED, REVIEW if trim_px >= review_px else INFO,
+                    f"Re-showed {size(trim_px)} of dark sole edge / outsole trim from the original photo "
+                    "that the model had cut away.", trim_px, _bbox(trim))
+        rep.metrics["dark_trim_restored_px"] = trim_px
 
     # --- 4. detached pieces: fragments or specks -----------------------------
     fg_now = alpha >= s.alpha_on
@@ -562,6 +741,7 @@ def analyze(src_rgb: np.ndarray, alpha: np.ndarray, settings: Optional[GuardSett
     Used by the QC step. Pass the alpha that will actually be exported.
     """
     s = settings or GuardSettings()
-    s = GuardSettings(**{**asdict(s), "restore_dropped": False, "remove_bg_specks": False})
+    s = GuardSettings(**{**asdict(s), "restore_dropped": False, "remove_bg_specks": False,
+                                         "restore_dark_trim": False})
     _, report, _ = protect_and_inspect(src_rgb, alpha, s)
     return report
