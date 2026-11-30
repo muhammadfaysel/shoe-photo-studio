@@ -14,6 +14,7 @@ from PIL import Image, ImageOps
 
 import background_intel as bgi
 import shoe_detail_guard as sdg
+import studio_layout
 from quality_control import (
     QC_FAILED, QC_ICON, QC_MEANING, QC_PASS, QC_RANK, QC_REVIEW, run_quality_control,
 )
@@ -167,32 +168,8 @@ def make_cutout(raw: bytes, padding_percent: int, output_size: int, protect_deta
     if src_np is not full_np:
         alpha = np.array(Image.fromarray(work_alpha).resize((full_w, full_h), Image.Resampling.BILINEAR), dtype=np.uint8)
 
-    # Bounding box from row/column projections (same result as np.where, far less memory).
-    visible = alpha > 8
-    rows = np.flatnonzero(visible.any(axis=1))
-    cols = np.flatnonzero(visible.any(axis=0))
-    del visible
-    if rows.size == 0:
-        raise ValueError("The model did not detect a foreground object.")
-    left, top = int(cols[0]), int(rows[0])
-    right, bottom = int(cols[-1]) + 1, int(rows[-1]) + 1
-
-    # Build RGBA only for the cropped area: identical pixels to cropping a full-size RGBA.
-    rgba = np.dstack((full_np[top:bottom, left:right], alpha[top:bottom, left:right])).astype(np.uint8)
-    cutout = Image.fromarray(rgba, mode="RGBA")
-    del rgba
-
-    usable_fraction = max(0.50, 1.0 - (2.0 * padding_percent / 100.0))
-    max_side = int(output_size * usable_fraction)
-    scale = min(1.0, max_side / max(cutout.size))
-    if scale < 1.0:
-        new_size = (max(1, round(cutout.width * scale)), max(1, round(cutout.height * scale)))
-        cutout = cutout.resize(new_size, Image.Resampling.LANCZOS)
-
-    canvas = Image.new("RGBA", (output_size, output_size), (0, 0, 0, 0))
-    x = (output_size - cutout.width) // 2
-    y = (output_size - cutout.height) // 2
-    canvas.alpha_composite(cutout, (x, y))
+    # Same clear margin on every side, shoe never enlarged (sole never touches the edge).
+    canvas, (left, top, right, bottom) = studio_layout.frame_cutout(full_np, alpha, output_size, padding_percent)
     # Background intelligence: measures colours only, never changes pixels.
     try:
         analysis = bgi.analyse_shoe(src_np, work_alpha)
@@ -215,8 +192,8 @@ def png_bytes(img: Image.Image) -> bytes:
     img.save(out, format="PNG", optimize=True)
     return out.getvalue()
 
-def jpeg_bytes(img: Image.Image, bg_rgb=(255, 255, 255)) -> bytes:
-    flat = bgi.compose_on_background(img, bg_rgb)
+def jpeg_bytes(img: Image.Image, bg_rgb=(255, 255, 255), shadow: bool = False) -> bytes:
+    flat = studio_layout.compose(img, bg_rgb, shadow)
     out = io.BytesIO()
     flat.save(out, format="JPEG", quality=95, subsampling=0, optimize=True)
     return out.getvalue()
@@ -249,16 +226,16 @@ def output_background(output_format: str, smart_choice):
         return smart_choice["name"], smart_choice["rgb"]
     return "Transparent", None
 
-def render_output(img: Image.Image, bg_rgb):
+def render_output(img: Image.Image, bg_rgb, shadow: bool = False):
     """Return (bytes, extension, mime) for the selected background."""
     if bg_rgb is None:
-        return png_bytes(img), "png", "image/png"
-    return jpeg_bytes(img, bg_rgb), "jpg", "image/jpeg"
+        return png_bytes(img), "png", "image/png"  # transparent PNG: no shadow added
+    return jpeg_bytes(img, bg_rgb, shadow), "jpg", "image/jpeg"
 
 def contrast_warning(bg_name: str, smart_choice) -> str | None:
     """Warn when the chosen background would hide part of the shoe's edge."""
-    if bg_name == "Transparent":
-        return None
+    if bg_name == "Transparent" or bg_name == smart_choice.get("name"):
+        return None  # this IS the background Smart Contrast picked for the shoe
     share = smart_choice.get("scores", {}).get(bg_name, smart_choice.get("blend_share"))
     if share is None:
         return "Colour analysis unavailable: check edge contrast manually."
@@ -339,18 +316,25 @@ with st.sidebar:
     padding = st.slider("Clear margin around shoe", min_value=5, max_value=20, value=12, step=1, format="%d%%")
     output_format = st.radio(
         "Image background / format", OUTPUT_FORMATS, index=0,
-        help="Smart Contrast picks white unless the shoe's edges would blend into it, then a light grey, "
-             "mid grey or charcoal neutral. One background is chosen per shoe so its photos match. "
+        help="Smart Contrast looks at the shoe's upper colour AND sole colour. A dark shoe with a dark sole "
+             "stays on white; a white sole gets a darker neutral grey so its edge stands out; an all-white shoe "
+             "gets a mid grey. One background is chosen per shoe so its photos match. "
              "You can switch formats after processing without reprocessing."
+    )
+    soft_shadow = st.checkbox(
+        "Soft shadow under the sole", value=True,
+        help="Adds a soft grey shadow on the background under the shoe so it does not look like it is floating. "
+             "Only the background is darkened; shoe pixels are not changed. Not added to transparent PNGs."
     )
     gap_minutes = st.slider("Suggest a new shoe after a capture-time gap", min_value=1, max_value=30, value=gap_default, step=1, format="%d minutes")
     st.caption("Capture-time grouping is only a suggestion. Always verify groups before processing.")
     st.divider()
     protect_details = st.checkbox(
         "Shoe-detail protection", value=True,
-        help="Re-shows original shoe pixels the model clearly dropped (e.g. a faded white sole or a hole punched in the upper) "
-             "and hides tiny detached backdrop specks. It only changes which original pixels are visible; it never paints "
-             "or reconstructs shoe pixels. Anything uncertain is flagged for REVIEW."
+        help="Re-shows original shoe pixels the model clearly dropped (e.g. a white sole cut away, checked with a second "
+             "model, or a hole punched in the upper) and hides small loose specks that are not attached to the shoe. "
+             "Shoe trees and anything joined to the shoe are kept. It only changes which original pixels are visible; "
+             "it never paints or reconstructs shoe pixels."
     )
     st.caption("The shoe is never enlarged. Original RGB pixels are retained under the alpha mask; detail protection only adjusts that mask from evidence in the photo.")
     # Off by default at the owner's request (29 Nov 2026): no REVIEW labels and no
@@ -481,7 +465,7 @@ if st.button("Process All Shoes", type="primary", disabled=bool(missing_groups))
                 elif detail_report is not None:
                     for flag in detail_report.flags:
                         if flag.code in (sdg.RESTORED_DROPPED_PIXELS, sdg.INTERIOR_HOLE_RESTORED,
-                                         sdg.DARK_TRIM_RESTORED) and flag.severity == sdg.REVIEW:
+                                         sdg.DARK_TRIM_RESTORED, sdg.SOLE_RESCUED) and flag.severity == sdg.REVIEW:
                             qc["reasons"].append(flag.message)
                             if qc["status"] == QC_PASS:
                                 qc["status"] = QC_REVIEW
@@ -599,13 +583,15 @@ for group_no in groups:
                     + "".join(f"\n- {r}" for r in q["reasons"]))
                 if result.get("image") is None:
                     continue
-                preview = result["image"] if bg_rgb is None else bgi.compose_on_background(result["image"], bg_rgb)
+                preview = result["image"] if bg_rgb is None else studio_layout.compose(result["image"], bg_rgb, soft_shadow)
                 st.image(preview, caption=f"Processed — Shoe {group_no} — {bg_name} background", use_container_width=True)
                 analysis = result.get("analysis") or {}
                 if "dominant_name" in analysis:
                     st.caption(
                         f"Detected shoe colour: **{analysis['dominant_name']}** ({analysis['dominant_hex']}) · "
                         f"near-white areas: {analysis['near_white_share']:.0%}"
+                        + (f" · upper: **{analysis['upper_name']}** · sole: **{analysis['sole_name']}**"
+                           if analysis.get("upper_name") and analysis.get("sole_name") else "")
                     )
                     if analysis.get("blends_with_original_bg"):
                         st.warning(
@@ -622,7 +608,7 @@ for group_no in groups:
                         st.caption("Grey: removed as background. Cyan: original pixels re-shown by detail protection. "
                                    "Red: possible missing shoe part. Magenta: see-through areas inside the shoe. "
                                    "Orange: detached pieces kept. Yellow: low-contrast edge, backdrop-like or shadow area kept.")
-                data, ext, mime = render_output(result["image"], bg_rgb)
+                data, ext, mime = render_output(result["image"], bg_rgb, soft_shadow)
                 st.download_button(
                     "Download this image",
                     data=data,
@@ -666,7 +652,7 @@ else:
                 if q["status"] == QC_FAILED or result.get("image") is None:
                     relative_path = ""  # FAILED: listed in the CSV, not exported
                 else:
-                    image_data, ext, _mime = render_output(result["image"], bg_rgb)
+                    image_data, ext, _mime = render_output(result["image"], bg_rgb, soft_shadow)
                     image_filename = f"{image_stem}_{key.split('-')[0]}.{ext}"
                     folder = f"Shoe_{group_no:03d}_{sku_or_name}" + ("/NEEDS_REVIEW" if q["status"] == QC_REVIEW else "")
                     relative_path = f"{folder}/{image_filename}"

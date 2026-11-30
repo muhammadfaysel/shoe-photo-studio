@@ -57,6 +57,7 @@ SHADOW_INCLUDED = "SHADOW_INCLUDED"
 TOUCHES_FRAME = "TOUCHES_FRAME"
 BUSY_BACKGROUND = "BUSY_BACKGROUND"
 DARK_TRIM_RESTORED = "DARK_TRIM_RESTORED"
+SOLE_RESCUED = "SOLE_RESCUED"
 
 
 @dataclass
@@ -98,6 +99,7 @@ class GuardSettings:
     restore_dropped: bool = True       # re-show clearly-shoe original pixels the model hid
     remove_bg_specks: bool = True      # hide tiny detached background-coloured specks
     restore_dark_trim: bool = False    # (pixel-only version; off: it cannot tell rubber from shadow) re-show a black outsole strip / design the model cut off a pale sole
+    rescue_sole: bool = True           # re-show white/pale sole pixels and second-model sole pixels joined to the shoe
     alpha_on: int = 128                # alpha >= this counts as "shoe" for analysis
     min_contrast: float = 6.0          # minimum colour difference (Delta E) that counts as distinct
     review_area_frac: float = 0.002    # region >= 0.2% of shoe area is worth a review flag
@@ -254,6 +256,108 @@ def _dark_trim_second_opinion(L: np.ndarray, alpha: np.ndarray, second: np.ndarr
     out[region] = second[region]
     out[region] = np.maximum(out[region], alpha[region])
     return keep, out
+
+
+# ----------------------------------------------------------------------------
+# Sole rescue (white / pale sole the main model cut away)
+# ----------------------------------------------------------------------------
+
+def _sole_rescue(lab: np.ndarray, shadow_like: np.ndarray, alpha: np.ndarray,
+                 model_alpha: np.ndarray, second: Optional[np.ndarray], alpha_on: int, diag: float):
+    """Re-show sole pixels the main model removed. Original pixels only.
+
+    Two kinds of evidence, both limited to the lower part of the shoe (the sole
+    zone), to a band next to the shoe, and to pieces JOINED to the shoe:
+      * second-model check: the second model (ISNet) says the pixel is shoe and
+        the pixel looks different from the backdrop around it (the sole region
+        is the union of both models);
+      * white-sole rescue: the pixel is white / cream, clearly paler than the
+        backdrop around it, and at least one model half-saw it.
+    A piece is rejected when, as a whole, it looks like the backdrop or like a
+    cast shadow, or when it is suspiciously large. The visibility used is the
+    second model's own soft alpha (real edge) or full for clear pale sole
+    pixels. RGB pixels are never changed.
+
+    Returns (mask of re-shown pixels, uint8 alpha for them).
+    """
+    h, w = alpha.shape
+    fg = alpha >= alpha_on
+    empty = np.zeros_like(fg)
+    if not fg.any():
+        return empty, np.zeros_like(alpha)
+    comp, n, sizes = _components(fg)
+    main = np.isin(comp, [i + 1 for i, sz in enumerate(sizes) if sz >= 0.10 * sizes.max()])
+    bb = _bbox(main)
+    shoe_area = int(main.sum())
+    reach = max(6.0, 0.06 * diag)
+    dist = ndi.distance_transform_edt(~main)
+    zone = np.zeros_like(fg)
+    # Sole zone: lower part of the shoe (the shoe-tree spring makes the box taller,
+    # so a generous 40% is still only the sole and lower edge of the upper).
+    y0 = bb[1] + int(0.60 * (bb[3] - bb[1]))
+    zone[y0:min(h, int(bb[3] + reach) + 1),
+         max(0, int(bb[0] - reach)):min(w, int(bb[2] + reach) + 1)] = True
+    # Gaps enclosed by the shoe (between laces, inside a heel loop) are not sole:
+    # they are handled by the hole check. Only the outside edge is rescued here.
+    enclosed = ndi.binary_fill_holes(main)
+    near = (dist > 0) & (dist <= reach) & zone & (alpha < alpha_on) & ~enclosed
+    if not near.any():
+        return empty, np.zeros_like(alpha)
+
+    sec = second if (second is not None and second.shape == alpha.shape) else np.zeros_like(alpha)
+    # Backdrop right around the sole: a ring further out that neither model kept.
+    ring = (dist > reach) & (dist <= 2.5 * reach) & (alpha < 16) & (sec < 16)
+    ring_zone = np.zeros_like(fg)
+    ring_zone[y0:, :] = True
+    ring &= ring_zone
+    if ring.sum() < 50:
+        ring = (dist > reach) & (alpha < 16)
+    if ring.sum() < 50:
+        return empty, np.zeros_like(alpha)
+    ref = np.median(lab[ring], axis=0)
+    d = np.sqrt(((lab - ref) ** 2).sum(-1))
+    L = lab[..., 0]
+    chroma = np.sqrt(lab[..., 1] ** 2 + lab[..., 2] ** 2)
+
+    second_says = sec >= alpha_on
+    some_model = np.maximum(model_alpha, sec) >= 24
+    pale = (L >= 66) & (chroma <= 24) & (L - ref[0] >= 5)
+    distinct = d >= 10
+    cand = near & ~shadow_like & distinct & (second_says | (pale & some_model))
+
+    touching = _dilate_disk(main, 1.5)
+    cl, cn, csz = _components(cand)
+    keep = np.zeros_like(fg)
+    for i in range(cn):
+        if csz[i] < 15 or csz[i] > 0.25 * shoe_area:
+            continue
+        region = cl == i + 1
+        if not (region & touching).any():
+            continue
+        # A real cut-off sole piece reaches beyond the normal soft edge; a 1-2 px
+        # rim along the outline is just the models disagreeing about the edge.
+        if int((region & (dist >= 3)).sum()) < 12:
+            continue
+        if float(np.median(d[region])) < 12:      # as a whole it looks like backdrop
+            continue
+        if float(shadow_like[region].mean()) > 0.3:
+            continue
+        keep |= region
+    if not keep.any():
+        return empty, np.zeros_like(alpha)
+    # Pieces joined to the shoe only through another rescued piece also count.
+    joined = ndi.label(keep | main, structure=np.ones((3, 3), bool))[0]
+    ids = np.unique(joined[main])
+    keep &= np.isin(joined, ids[ids > 0])
+
+    out = np.zeros_like(alpha)
+    core = _erode_disk(keep, 1)
+    out[keep] = sec[keep]
+    out[keep & pale & core] = 255
+    out[keep & second_says & core] = np.maximum(out[keep & second_says & core], 230)
+    out[keep] = np.maximum(out[keep], alpha[keep])
+    shown = keep & (out >= alpha_on)
+    return shown, np.where(keep, out, 0).astype(np.uint8)
 
 
 _STATS = None  # set to a list to collect per-strip measurements (testing only)
@@ -566,6 +670,20 @@ def protect_and_inspect(src_rgb: np.ndarray, model_alpha: np.ndarray,
                     "that the model had cut away.", trim_px, _bbox(trim))
         rep.metrics["dark_trim_restored_px"] = trim_px
 
+    # --- 3c. sole rescue: white / pale sole and second-model union -----------
+    if s.rescue_sole and s.restore_dropped:
+        sole, sole_alpha = _sole_rescue(lab, shadow_like, alpha, alpha_in,
+                                        None if second_alpha is None else np.asarray(second_alpha, np.uint8),
+                                        s.alpha_on, diag)
+        sole_px = int(sole.sum())
+        if sole_px:
+            alpha = np.maximum(alpha, sole_alpha)
+            restored |= sole
+            rep.add(SOLE_RESCUED, REVIEW if sole_px >= review_px else INFO,
+                    f"Re-showed {size(sole_px)} of sole from the original photo that the model had cut away "
+                    "(joined to the shoe and different from the backdrop).", sole_px, _bbox(sole))
+        rep.metrics["sole_rescue_px"] = sole_px
+
     # --- 4. detached pieces: fragments or specks -----------------------------
     fg_now = alpha >= s.alpha_on
     comp, n, sizes = _components(fg_now)
@@ -584,7 +702,16 @@ def protect_and_inspect(src_rgb: np.ndarray, model_alpha: np.ndarray,
             sz = int(sizes[i])
             bgish = float(np.median(dE[region])) <= T or float(shadow_like[region].mean()) > 0.5
             far = float(dist_to_main[region].min()) > 0.02 * diag
-            if bgish and far and sz < 0.001 * shoe_area and s.remove_bg_specks:
+            # Small loose specks NOT attached to the shoe are hidden. A small piece is
+            # kept only when it is not backdrop-coloured AND the second model also
+            # sees it as an object (could be a loose lace end). Shoe trees and other
+            # attached parts are never touched here: they are part of the main shoe.
+            second_ok = (second_alpha is not None and np.asarray(second_alpha).shape == alpha.shape
+                         and float((np.asarray(second_alpha)[region] >= s.alpha_on).mean()) >= 0.5)
+            tiny = sz < 0.0003 * shoe_area
+            small = sz < 0.003 * shoe_area
+            loose_speck = (bgish and far and sz < 0.001 * shoe_area) or tiny or (small and (bgish or not second_ok))
+            if loose_speck and s.remove_bg_specks:
                 alpha[region] = 0
                 speck_px += sz
             elif bgish:
@@ -593,8 +720,16 @@ def protect_and_inspect(src_rgb: np.ndarray, model_alpha: np.ndarray,
             else:
                 frag_obj_px += sz
                 frag_obj_mask |= region
+    # Faint see-through specks away from the shoe (alpha below the "shoe" level,
+    # so they are not pieces above) would show as a haze and push the framing.
+    if s.remove_bg_specks and n:
+        far_zone = ~_dilate_disk(alpha >= s.alpha_on, max(3, 0.01 * diag))
+        faint = far_zone & (alpha > 0) & (alpha < 64)
+        if faint.any():
+            speck_px += int(faint.sum())
+            alpha[faint] = 0
     if speck_px:
-        rep.add(SPECKS_REMOVED, INFO, f"Hid {size(speck_px)} of tiny detached backdrop specks.", speck_px)
+        rep.add(SPECKS_REMOVED, INFO, f"Hid {size(speck_px)} of small loose specks not attached to the shoe.", speck_px)
     if frag_bg_px >= max(20, review_px // 4):
         rep.add(BACKGROUND_FRAGMENT, REVIEW,
                 f"Backdrop-coloured fragments ({size(frag_bg_px)}) remain away from the shoe.",
@@ -742,6 +877,6 @@ def analyze(src_rgb: np.ndarray, alpha: np.ndarray, settings: Optional[GuardSett
     """
     s = settings or GuardSettings()
     s = GuardSettings(**{**asdict(s), "restore_dropped": False, "remove_bg_specks": False,
-                                         "restore_dark_trim": False})
+                                         "restore_dark_trim": False, "rescue_sole": False})
     _, report, _ = protect_and_inspect(src_rgb, alpha, s)
     return report

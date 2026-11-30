@@ -211,6 +211,55 @@ def analyse_shoe(src_rgb: np.ndarray, alpha: np.ndarray) -> dict:
 
     near_white_share = float(((body_lab[:, 0] >= 88) & (np.hypot(body_lab[:, 1], body_lab[:, 2]) < 12)).mean())
 
+    # Sole versus upper. The sole is the bottom band of the shoe; it is measured
+    # on its own so the background can be chosen for the sole edge too (a white
+    # sole on a light background looks faded even when the upper is dark).
+    ys = np.flatnonzero(solid.any(axis=1))
+    sole_band = np.zeros_like(shoe)
+    if ys.size:
+        top_y, bot_y = int(ys[0]), int(ys[-1])
+        sole_band[top_y + int(0.78 * (bot_y - top_y)):bot_y + 1, :] = True
+    sole_body = sample(solid & sole_band, 8000)
+    upper_body = sample(solid & ~sole_band, 12000)
+    # Edge of the lower part of the shoe (sole zone, generous so front and back
+    # views, where the sole wraps up around the toe or heel, are covered too).
+    lower = np.zeros_like(shoe)
+    if ys.size:
+        lower[top_y + int(0.55 * (bot_y - top_y)):bot_y + 1, :] = True
+    sole_edge = sample(edge & lower, EDGE_SAMPLE_LIMIT // 2)
+    upper_edge = sample(edge & ~lower, EDGE_SAMPLE_LIMIT)
+    # A thicker band just inside the lower outline: this is what the eye sees as
+    # "the sole edge" (the 1-2 px rim itself is often shaded or mixed).
+    sole_rim_pale_share, sole_rim_pale_L = 0.0, None
+    if ys.size:
+        # Bottom-facing band: in every column, the lowest part of the shoe (from
+        # its bottom edge up by ~7% of the shoe height). That is the sole.
+        k = max(4, int(0.07 * (bot_y - top_y)))
+        has = solid.any(axis=0)
+        h_img = solid.shape[0]
+        ybot = h_img - 1 - np.argmax(solid[::-1, :], axis=0)
+        yy = np.arange(h_img)[:, None]
+        rim = solid & has[None, :] & (yy <= ybot[None, :]) & (yy > (ybot - k)[None, :]) & lower
+        if rim.sum() >= 50:
+            rim_lab = rgb_to_lab(sample(rim, 8000))
+            pale_px = (rim_lab[:, 0] >= 75) & (np.hypot(rim_lab[:, 1], rim_lab[:, 2]) < 25)
+            sole_rim_pale_share = float(pale_px.mean())
+            if pale_px.any():
+                sole_rim_pale_L = float(np.median(rim_lab[pale_px, 0]))
+
+    def summary(px):
+        if len(px) == 0:
+            return None, None, 0.0, None
+        lab_px = rgb_to_lab(px)
+        med = tuple(float(v) for v in np.median(px, axis=0))
+        pale = float(((lab_px[:, 0] >= 78) & (np.hypot(lab_px[:, 1], lab_px[:, 2]) < 22)).mean())
+        return med, colour_name(med), pale, float(np.median(lab_px[:, 0]))
+
+    sole_rgb, sole_name, sole_pale_share, sole_L = summary(sole_body)
+    if sole_rim_pale_share >= PALE_SOLE_RIM_SHARE:
+        sole_name = "White / cream"  # the visible sole edge is mostly white or cream
+    upper_rgb, upper_name, upper_pale_share, upper_L = summary(upper_body)
+
     # Blend with the ORIGINAL background: compare shoe edge pixels with the
     # background immediately around the shoe.
     original_bg = None
@@ -252,6 +301,13 @@ def analyse_shoe(src_rgb: np.ndarray, alpha: np.ndarray) -> dict:
                                     and (original_blend_share > ORIGINAL_BG_WARN_SHARE
                                          or similar_colour_share > ORIGINAL_BG_WARN_SHARE)),
         "edge_lab": edge_lab.astype(np.float32),
+        "sole_edge_lab": rgb_to_lab(sole_edge).astype(np.float32) if len(sole_edge) else np.zeros((0, 3), np.float32),
+        "upper_edge_lab": rgb_to_lab(upper_edge).astype(np.float32) if len(upper_edge) else np.zeros((0, 3), np.float32),
+        "sole_name": sole_name, "sole_hex": hex_colour(sole_rgb) if sole_rgb else None,
+        "sole_pale_share": sole_pale_share, "sole_L": sole_L,
+        "upper_name": upper_name, "upper_hex": hex_colour(upper_rgb) if upper_rgb else None,
+        "upper_pale_share": upper_pale_share, "upper_L": upper_L,
+        "sole_rim_pale_share": sole_rim_pale_share, "sole_rim_pale_L": sole_rim_pale_L,
     }
 
 
@@ -262,36 +318,123 @@ def blend_share(edge_lab: np.ndarray, bg_rgb) -> float:
     return float((delta_e(edge_lab, rgb_to_lab(np.array(bg_rgb, dtype=np.float64))) < BLEND_DELTA_E).mean())
 
 
+# Smart Contrast v2: the background follows the shoe's upper AND sole colours.
+# Lightest first; the lightest one that keeps both the upper edge and the sole
+# edge clearly visible wins. So a dark shoe with a dark sole stays on white,
+# a white sole gets a darker neutral grey, an all-white shoe gets a mid grey.
+SMART_CANDIDATES_V2 = [
+    ("White", WHITE),
+    ("Light Grey", LIGHT_GREY),
+    ("Soft Grey", (218, 218, 218)),
+    ("Mid Grey", (198, 198, 198)),
+    ("Stone Grey", (184, 184, 184)),
+    ("Darker Grey", (166, 166, 166)),
+    ("Charcoal", (58, 58, 58)),
+]
+# The sole edge needs a clearer difference than the rest (a white sole on a
+# near-white background looks faded even when it is technically visible).
+SOLE_DELTA_E = 16.0
+MAX_SOLE_BLEND_SHARE = 0.10
+# When at least this share of the band inside the lower outline is white / pale,
+# the shoe counts as having a white sole. The background is then a neutral grey
+# at least SOLE_L_GAP lightness units darker than the sole.
+PALE_SOLE_RIM_SHARE = 0.18
+SOLE_L_GAP = 15.0
+MAX_UPPER_BLEND_ON_GREY = 0.15
+
+
+def _share_below(lab: np.ndarray, bg_rgb, limit: float) -> float:
+    if lab is None or len(lab) == 0:
+        return 0.0
+    return float((delta_e(lab, rgb_to_lab(np.array(bg_rgb, dtype=np.float64))) < limit).mean())
+
+
 def choose_smart_background(analyses: list[dict]) -> dict:
     """Pick one neutral background for a set of photos (one shoe's photos).
 
-    One choice per shoe keeps a product's photographs consistent.
+    One choice per shoe keeps a product's photographs consistent. The choice
+    looks at the upper edge and the sole edge separately.
     """
-    edges = [a["edge_lab"] for a in analyses if a and a.get("edge_lab") is not None and len(a["edge_lab"])]
-    edge_lab = np.concatenate(edges) if edges else np.zeros((0, 3))
-    scores = [(name, rgb, blend_share(edge_lab, rgb)) for name, rgb in SMART_CANDIDATES]
-    for name, rgb, share in scores:
-        if share <= MAX_BLEND_SHARE:
-            chosen = (name, rgb, share)
-            break
+    usable = [a for a in analyses if a and a.get("edge_lab") is not None]
+
+    def cat(key):
+        parts = [a[key] for a in usable if a.get(key) is not None and len(a[key])]
+        return np.concatenate(parts) if parts else np.zeros((0, 3))
+
+    sole_lab = cat("sole_edge_lab")
+    upper_lab = cat("upper_edge_lab")
+    if len(sole_lab) == 0 and len(upper_lab) == 0:  # older analysis: whole edge only
+        upper_lab = cat("edge_lab")
+    edge_lab = cat("edge_lab")
+
+    # Is it a white / pale sole? Measured on the band just inside the lower
+    # outline (what the eye reads as the sole edge).
+    rim_shares = [a.get("sole_rim_pale_share") for a in usable if a.get("sole_rim_pale_share") is not None]
+    rim_Ls = [a.get("sole_rim_pale_L") for a in usable if a.get("sole_rim_pale_L") is not None]
+    pale_share = float(np.mean(rim_shares)) if rim_shares else 0.0
+    pale_sole = pale_share >= PALE_SOLE_RIM_SHARE and bool(rim_Ls)
+    all_lab = np.concatenate([upper_lab, sole_lab]) if len(sole_lab) else upper_lab
+
+    greys = [(n, c) for n, c in SMART_CANDIDATES_V2 if n != "Charcoal"]
+    rows = []
+    for name, rgb in SMART_CANDIDATES_V2:
+        up = _share_below(upper_lab, rgb, BLEND_DELTA_E)
+        so = _share_below(sole_lab, rgb, SOLE_DELTA_E)
+        rows.append((name, rgb, up, so))
+    by_name = {r[0]: r for r in rows}
+
+    ok = True
+    if pale_sole:
+        # Rule 1: white / pale sole -> a neutral grey clearly darker than the sole,
+        # the lightest one that still keeps the upper visible.
+        pale_L = float(np.median(rim_Ls))
+        target = pale_L - SOLE_L_GAP
+        darker = [(n, c) for n, c in greys if float(rgb_to_lab(np.array(c, np.float64))[0]) <= target] or [greys[-1]]
+        pick = next(((n, c) for n, c in darker if by_name[n][2] <= MAX_UPPER_BLEND_ON_GREY), None)
+        if pick is None:
+            # Faisal's rule: a white sole always gets the darker grey; parts of the
+            # upper that are also pale still stand out more on grey than on white.
+            pick = min(darker, key=lambda nc: by_name[nc[0]][2])
+        name, rgb = pick
     else:
-        chosen = min(scores, key=lambda s: s[2])
-    name, rgb, share = chosen
-    white_share = scores[0][2]
-    if name == "White":
-        reason = "Shoe edges stand out clearly on white."
+        # Rule 2: no white sole -> the lightest neutral where the shoe's edge stays
+        # clearly visible (dark shoes stay on white; pale uppers get grey or charcoal).
+        scored = [(n, c, blend_share(all_lab, c)) for n, c in SMART_CANDIDATES_V2]
+        pick = next((s for s in scored if s[2] <= MAX_BLEND_SHARE), None)
+        if pick is None:
+            pick = min(scored, key=lambda s: s[2])
+            ok = False
+        name, rgb = pick[0], pick[1]
+    share = blend_share(edge_lab, rgb)
+
+    def sole_word():
+        names = [a.get("sole_name") for a in usable if a.get("sole_name")]
+        if pale_sole:
+            return "white / pale sole"
+        return f"{names[0].lower()} sole" if names else "sole"
+
+    def upper_word():
+        names = [a.get("upper_name") for a in usable if a.get("upper_name")]
+        return f"{names[0].lower()} upper" if names else "upper"
+
+    if pale_sole:
+        reason = (f"{name} chosen because the shoe has a white / pale sole: a darker neutral grey makes the "
+                  f"sole edge stand out, and the {upper_word()} stays visible too.")
+    elif name == "White":
+        reason = f"The {upper_word()} and {sole_word()} both stand out clearly on white."
     else:
-        reason = (f"{white_share:.0%} of the shoe's edge would blend into white; "
-                  f"{name.lower()} keeps the edge visible.")
-    if share > MAX_BLEND_SHARE:
-        reason += f" Even the best option leaves {share:.0%} of the edge low-contrast, so check this shoe closely."
+        reason = (f"{name} chosen because parts of the shoe would blend into white; "
+                  f"on {name.lower()} the shoe's edges stay visible.")
+    if not ok:
+        reason += " Even the best option leaves some low-contrast edge, so check this shoe closely."
     return {
         "name": name,
         "rgb": rgb,
         "blend_share": share,
-        "low_contrast": share > MAX_BLEND_SHARE,
+        "low_contrast": not ok,
         "reason": reason,
-        "scores": {n: s for n, _, s in scores},
+        "scores": {r[0]: max(r[2], r[3]) for r in rows},
+        "pale_sole": pale_sole,
     }
 
 
