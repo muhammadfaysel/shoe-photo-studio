@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import io
 import hashlib
 import zipfile
@@ -66,7 +67,7 @@ def capture_datetime(raw: bytes):
 # Large photos: the shoe is FOUND on a working copy no longer than this (pixels),
 # then CUT from the full-size original. Exported shoe pixels always come from the
 # original photo at full resolution; only the mask is scaled up.
-WORK_MAX_SIDE = 3000
+WORK_MAX_SIDE = 2000  # online version: kept at 2000 to fit the free hosting memory (laptop uses 3000)
 # If the original is more than this many times larger than the working copy, the
 # scaled-up edge may be a couple of pixels off, so the photo always goes to REVIEW.
 UPSCALE_REVIEW_FACTOR = 2.0
@@ -108,15 +109,20 @@ def make_cutout(raw: bytes, padding_percent: int, output_size: int, protect_deta
     if src_np is not full_np:
         alpha = np.array(Image.fromarray(work_alpha).resize((full_w, full_h), Image.Resampling.BILINEAR), dtype=np.uint8)
 
+    # Bounding box from row/column projections (same result as np.where, far less memory).
     visible = alpha > 8
-    if not visible.any():
+    rows = np.flatnonzero(visible.any(axis=1))
+    cols = np.flatnonzero(visible.any(axis=0))
+    del visible
+    if rows.size == 0:
         raise ValueError("The model did not detect a foreground object.")
-    ys, xs = np.where(visible)
-    left, top = int(xs.min()), int(ys.min())
-    right, bottom = int(xs.max()) + 1, int(ys.max()) + 1
+    left, top = int(cols[0]), int(rows[0])
+    right, bottom = int(cols[-1]) + 1, int(rows[-1]) + 1
 
-    rgba = np.dstack((full_np, alpha)).astype(np.uint8)
-    cutout = Image.fromarray(rgba, mode="RGBA").crop((left, top, right, bottom))
+    # Build RGBA only for the cropped area: identical pixels to cropping a full-size RGBA.
+    rgba = np.dstack((full_np[top:bottom, left:right], alpha[top:bottom, left:right])).astype(np.uint8)
+    cutout = Image.fromarray(rgba, mode="RGBA")
+    del rgba
 
     usable_fraction = max(0.50, 1.0 - (2.0 * padding_percent / 100.0))
     max_side = int(output_size * usable_fraction)
@@ -433,6 +439,7 @@ if st.button("Process All Shoes", type="primary", disabled=bool(missing_groups))
                 "group": st.session_state.group_assignments.get(key, 1),
                 "qc": {"status": QC_FAILED, "reasons": [f"Processing error: {exc}"], "metrics": {}},
             }
+        gc.collect()  # free the previous photo's large arrays before the next one
         progress.progress(index / total, text=f"Processed {index} of {total}")
     if failures:
         st.error(f"{len(failures)} photograph(s) FAILED:")
