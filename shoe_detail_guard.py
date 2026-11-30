@@ -58,6 +58,7 @@ TOUCHES_FRAME = "TOUCHES_FRAME"
 BUSY_BACKGROUND = "BUSY_BACKGROUND"
 DARK_TRIM_RESTORED = "DARK_TRIM_RESTORED"
 SOLE_RESCUED = "SOLE_RESCUED"
+SOLE_EDGE_REFINED = "SOLE_EDGE_REFINED"
 
 
 @dataclass
@@ -100,6 +101,7 @@ class GuardSettings:
     remove_bg_specks: bool = True      # hide tiny detached background-coloured specks
     restore_dark_trim: bool = False    # (pixel-only version; off: it cannot tell rubber from shadow) re-show a black outsole strip / design the model cut off a pale sole
     rescue_sole: bool = True           # re-show white/pale sole pixels and second-model sole pixels joined to the shoe
+    refine_sole_edge: bool = True      # re-trace the whole sole zone (dark outsole kept, smears removed)
     alpha_on: int = 128                # alpha >= this counts as "shoe" for analysis
     min_contrast: float = 6.0          # minimum colour difference (Delta E) that counts as distinct
     review_area_frac: float = 0.002    # region >= 0.2% of shoe area is worth a review flag
@@ -323,9 +325,7 @@ def _sole_rescue(lab: np.ndarray, shadow_like: np.ndarray, alpha: np.ndarray,
     some_model = np.maximum(model_alpha, sec) >= 24
     pale = (L >= 66) & (chroma <= 24) & (L - ref[0] >= 5)
     distinct = d >= 10
-    # Where the second model is sure, trust its whole outline (checked piece by
-    # piece below); a per-pixel colour test tears the edge on textured backdrops.
-    cand = near & ((second_says & ~shadow_like) | (pale & some_model & distinct & ~shadow_like))
+    cand = near & ~shadow_like & distinct & (second_says | (pale & some_model))
 
     touching = _dilate_disk(main, 1.5)
     cl, cn, csz = _components(cand)
@@ -360,6 +360,194 @@ def _sole_rescue(lab: np.ndarray, shadow_like: np.ndarray, alpha: np.ndarray,
     out[keep] = np.maximum(out[keep], alpha[keep])
     shown = keep & (out >= alpha_on)
     return shown, np.where(keep, out, 0).astype(np.uint8)
+
+
+# ----------------------------------------------------------------------------
+# Sole edge refine (whole outsole, clean edge, no smears)
+# ----------------------------------------------------------------------------
+
+REFINE_MAX_PIXELS = 700_000  # the sole-zone crop is solved at most this big (speed / memory)
+REFINE_ZONE_START = 0.40     # sole zone = lower 60% of the shoe (heel counter, midsole, outsole)
+
+
+def _sole_edge_refine(lab: np.ndarray, alpha: np.ndarray, model_alpha: np.ndarray,
+                      second: Optional[np.ndarray], shadow_like: np.ndarray, alpha_on: int):
+    """Re-decide the lower part of the shoe (sole zone) as one clean shape.
+
+    Why: both models often cut a dark outsole (navy / black rubber under a white
+    midsole) away, or keep it only as a blurry half-transparent smear. Pixel
+    rules alone cannot tell such rubber from a dark backdrop or shadow.
+
+    How (alpha only, original pixels only, nothing painted):
+      1. Seeds "shoe": pixels either model is confident about (not shadow).
+      2. Seeds "background": pixels far from anything either model kept, plus
+         pixels whose colour clearly belongs to the backdrop around the sole
+         (colour statistics of the backdrop vs. the confident shoe pixels).
+      3. A random-walker segmentation decides every other pixel in the sole zone
+         from the photo's own colour edges, so the outline follows the real
+         edge of the rubber.
+      4. Only pieces joined to the shoe are kept; tiny holes / bumps are
+         smoothed; the edge gets a 1 px soft rim (alpha only).
+    Pixels the main model was confident about are never hidden.
+
+    Returns (zone mask or None, new alpha for the zone, re-shown mask, hidden mask).
+    """
+    from skimage.segmentation import random_walker
+
+    h, w = alpha.shape
+    sec = second if (second is not None and second.shape == alpha.shape) else None
+    if sec is None:
+        return None
+    U = np.maximum(model_alpha, sec)
+    # "Sure" = both models agree (one confident, the other at least half sure).
+    # A pixel only ONE model is confident about (typically a shadow, a table
+    # reflection or bubble wrap under the sole that the main model kept) is not
+    # a seed and not protected: the segmentation decides it from the photo.
+    # This only applies to the bottom of the shoe (lowest 25%: under the sole,
+    # at the toe and heel ends), where those leftovers appear. Higher up
+    # (heel tab, laces, shoe tree) the main model's confident pixels stay shoe.
+    agree = ((model_alpha >= 200) & (sec >= 64)) | ((model_alpha >= 64) & (sec >= 200))
+    if not agree.any():
+        return None
+    ab = _bbox(agree)
+    bottom_band = np.zeros_like(agree)
+    bottom_band[ab[1] + int(0.75 * (ab[3] - ab[1])):, :] = True
+    conf_main = agree | ((model_alpha >= 200) & ~bottom_band)
+    conf = conf_main | ((sec >= 200) & ~shadow_like) | ((alpha >= 250) & (model_alpha >= 64) & ~(bottom_band & (sec < 64)))
+    if not conf.any():
+        return None
+    comp, n, sizes = _components(conf)
+    conf = np.isin(comp, [i + 1 for i, sz in enumerate(sizes) if sz >= 0.02 * sizes.max()])
+    bb = _bbox(conf)
+    diag = float(np.hypot(bb[2] - bb[0], bb[3] - bb[1]))
+    reach = int(max(8, 0.06 * diag))
+    y0 = bb[1] + int(REFINE_ZONE_START * (bb[3] - bb[1]))
+    y1 = min(h, bb[3] + reach)
+    x0, x1 = max(0, bb[0] - reach), min(w, bb[2] + reach)
+    if y1 - y0 < 8 or x1 - x0 < 8:
+        return None
+    c = (slice(y0, y1), slice(x0, x1))
+    Lc, confc, Uc = lab[c], conf[c], U[c]
+
+    # optional downscale of the crop (large photos)
+    ch, cw = Lc.shape[:2]
+    f = min(1.0, (REFINE_MAX_PIXELS / float(ch * cw)) ** 0.5)
+    if f < 1.0:
+        size = (max(8, int(cw * f)), max(8, int(ch * f)))
+        def small(a, resample=Image.Resampling.BILINEAR):
+            return np.asarray(Image.fromarray(a).resize(size, resample))
+        Ls = np.stack([small(Lc[..., k].astype(np.float32)) for k in range(3)], -1)
+        confs = small(confc.astype(np.uint8) * 255, Image.Resampling.NEAREST) > 127
+        Us = small(Uc)
+    else:
+        Ls, confs, Us = Lc, confc, Uc
+
+    some = Us >= 24
+    if not some.any():
+        return None
+    dist = ndi.distance_transform_edt(~some)
+    sdiag = diag * f
+    far = (Us < 10) & (dist > 0.06 * sdiag)
+    fg_seed = _erode_disk(confs, 2)
+    if far.sum() < 50 or fg_seed.sum() < 50:
+        return None
+
+    # colour statistics: backdrop (far pixels) vs. shoe (confident pixels)
+    def q(x):
+        Lq = np.clip(x[..., 0] / 100 * 16, 0, 15).astype(np.int32)
+        aq = np.clip((x[..., 1] + 64) / 128 * 16, 0, 15).astype(np.int32)
+        bq = np.clip((x[..., 2] + 64) / 128 * 16, 0, 15).astype(np.int32)
+        return Lq * 256 + aq * 16 + bq
+    Q = q(Ls)
+    hf = ndi.gaussian_filter(np.bincount(Q[fg_seed], minlength=4096).astype(np.float64).reshape(16, 16, 16), 0.7)
+    hb = ndi.gaussian_filter(np.bincount(Q[far], minlength=4096).astype(np.float64).reshape(16, 16, 16), 0.7)
+    hf /= hf.sum()
+    hb /= hb.sum()
+    lr = np.log(hf.ravel()[Q] + 1e-6) - np.log(hb.ravel()[Q] + 1e-6)
+    lr = ndi.uniform_filter(lr, 5)
+
+    seeds = np.zeros(Ls.shape[:2], np.int32)
+    seeds[(far | ((Us < 128) & (lr < -1.5)))] = 2
+    seeds[fg_seed] = 1
+    feat = Ls / np.array([100.0, 60.0, 60.0], dtype=np.float32)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        prob = random_walker(feat, seeds, beta=130, mode="cg_j", channel_axis=-1,
+                             return_full_prob=True, tol=1e-3)[0]
+    if f < 1.0:
+        prob = np.asarray(Image.fromarray(prob.astype(np.float32)).resize((cw, ch), Image.Resampling.BILINEAR))
+        lr = np.asarray(Image.fromarray(lr.astype(np.float32)).resize((cw, ch), Image.Resampling.BILINEAR))
+    fgm = prob > 0.5
+
+    # New pixels (that neither model at least half-kept) are only accepted UNDER
+    # the shoe: an outsole sits below the midsole, so the same column must have
+    # confident shoe a short way above. This stops the segmentation from
+    # spreading sideways into a dark backdrop (furniture, wall, shadows).
+    yy = np.arange(ch)[:, None]
+    last_conf = np.maximum.accumulate(np.where(confc, yy, -10 ** 6), axis=0)
+    below_shoe = (yy - last_conf) <= max(6, int(0.06 * diag))
+    fgm &= below_shoe | (Uc >= 128)
+
+    # keep only what is joined to the confident shoe; smooth tiny bumps / notches
+    r = max(1, int(round(0.003 * diag)))
+    fgm = ndi.binary_opening(ndi.binary_closing(fgm, structure=_disk(r)), structure=_disk(r))
+    fgm |= _erode_disk(confc, 1) | (conf_main[c])
+    lb, nl = ndi.label(fgm, structure=np.ones((3, 3), bool))
+    ids = np.unique(lb[confc & fgm])
+    fgm = np.isin(lb, ids[ids > 0])
+    # pin-holes (noise) are closed; real gaps between lugs stay open
+    holes = ndi.binary_fill_holes(fgm) & ~fgm
+    hl, hn, hs = _components(holes)
+    for i in range(hn):
+        if hs[i] < max(20, 0.00005 * diag * diag):
+            fgm |= hl == i + 1
+
+    # Reflection / dark shadow check (shiny table, glass, polished floor):
+    # a reflection or deep shadow under the shoe is dark and can look like
+    # rubber, but neither model sees any of it. A real outsole that the models
+    # cut away is still faintly seen by at least one of them over a good part
+    # of its area (soft alpha). New pieces with almost no such evidence are
+    # dropped and stay background.
+    added = fgm & ~confc & (Uc < 128)
+    if added.any():
+        al_, an_, as_ = _components(added)
+        for i in range(an_):
+            region = al_ == i + 1
+            if as_[i] >= 30 and float((Uc[region] >= 8).mean()) < 0.35:
+                fgm &= ~region
+        lb, nl = ndi.label(fgm, structure=np.ones((3, 3), bool))
+        ids = np.unique(lb[confc & fgm])
+        fgm = np.isin(lb, ids[ids > 0])
+
+    soft = ndi.gaussian_filter(fgm.astype(np.float32), 0.8) * 255.0
+    old = alpha[c].astype(np.float32)
+    new = np.where(conf_main[c], np.maximum(old, soft), soft)
+    # the top edge of the crop blends into the untouched alpha above it
+    ramp = np.clip(np.arange(ch, dtype=np.float32) / max(1.0, 0.04 * diag), 0, 1)[:, None]
+    new = ramp * new + (1 - ramp) * old
+    # Hiding is only for thin blurry smears. Anything the second model also
+    # sees, and any large piece, keeps its previous visibility: a big area both
+    # models half-kept is more likely a real (pale / blurred) shoe part.
+    secc = sec[c]
+    hide = (new < old - 32)
+    keep_old = hide & (secc >= 128)
+    hl2, hn2, hs2 = _components(hide & ~keep_old)
+    shoe_px = max(1, int(confc.sum()))
+    for i in range(hn2):
+        region = hl2 == i + 1
+        # a large piece is kept unless its colours clearly belong to the backdrop
+        if hs2[i] > 0.01 * shoe_px and float(np.median(lr[region])) > -1.0:
+            keep_old |= region
+    new = np.where(keep_old, np.maximum(new, old), new)
+    new = np.clip(new + 0.5, 0, 255).astype(np.uint8)
+    zone = np.zeros_like(alpha, dtype=bool)
+    zone[c] = True
+    out = alpha.copy()
+    out[c] = new
+    shown = (out >= alpha_on) & (alpha < alpha_on)
+    hidden = (out < alpha_on) & (alpha >= 16) & zone
+    return zone, out, shown, hidden
 
 
 _STATS = None  # set to a list to collect per-strip measurements (testing only)
@@ -686,6 +874,23 @@ def protect_and_inspect(src_rgb: np.ndarray, model_alpha: np.ndarray,
                     "(joined to the shoe and different from the backdrop).", sole_px, _bbox(sole))
         rep.metrics["sole_rescue_px"] = sole_px
 
+    # --- 3d. sole edge refine: whole outsole as one clean shape --------------
+    if s.refine_sole_edge and s.restore_dropped and second_alpha is not None:
+        try:
+            res = _sole_edge_refine(lab, alpha, alpha_in, np.asarray(second_alpha, np.uint8), shadow_like, s.alpha_on)
+        except Exception as exc:  # keep the result of the steps above
+            res = None
+            rep.metrics["sole_refine_error"] = str(exc)
+        if res is not None:
+            zone, alpha_ref, shown, hidden = res
+            restored = (restored & ~(zone & (alpha_ref < s.alpha_on))) | shown
+            alpha = alpha_ref
+            rep.metrics.update(sole_refine_shown_px=int(shown.sum()), sole_refine_hidden_px=int(hidden.sum()))
+            if shown.any():
+                rep.add(SOLE_EDGE_REFINED, INFO,
+                        f"Sole edge re-traced from the photo: re-showed {size(int(shown.sum()))} of outsole "
+                        f"and hid {size(int(hidden.sum()))} of blurry backdrop.", int(shown.sum()), _bbox(shown))
+
     # --- 4. detached pieces: fragments or specks -----------------------------
     fg_now = alpha >= s.alpha_on
     comp, n, sizes = _components(fg_now)
@@ -879,6 +1084,7 @@ def analyze(src_rgb: np.ndarray, alpha: np.ndarray, settings: Optional[GuardSett
     """
     s = settings or GuardSettings()
     s = GuardSettings(**{**asdict(s), "restore_dropped": False, "remove_bg_specks": False,
-                                         "restore_dark_trim": False, "rescue_sole": False})
+                                         "restore_dark_trim": False, "rescue_sole": False,
+                                         "refine_sole_edge": False})
     _, report, _ = protect_and_inspect(src_rgb, alpha, s)
     return report

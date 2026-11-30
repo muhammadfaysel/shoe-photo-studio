@@ -180,7 +180,7 @@ def make_cutout(raw: bytes, padding_percent: int, output_size: int, protect_deta
     if src_np is not full_np:
         alpha = np.array(Image.fromarray(work_alpha).resize((full_w, full_h), Image.Resampling.BILINEAR), dtype=np.uint8)
 
-    # Same clear margin on every side, shoe never enlarged (sole never touches the edge).
+    # Same clear margin on every side, centred; a shoe cut off at the photo edge sits flush with that canvas edge.
     canvas, (left, top, right, bottom) = studio_layout.frame_cutout(full_np, alpha, output_size, padding_percent)
     # Background intelligence: measures colours only, never changes pixels.
     try:
@@ -348,7 +348,7 @@ with st.sidebar:
              "Shoe trees and anything joined to the shoe are kept. It only changes which original pixels are visible; "
              "it never paints or reconstructs shoe pixels."
     )
-    st.caption("The shoe is never enlarged. Original RGB pixels are retained under the alpha mask; detail protection only adjusts that mask from evidence in the photo.")
+    st.caption("Each shoe is centred and sized to fill the frame with the same margin. A shoe cut off at the photo edge is placed against the same edge of the canvas. Original RGB pixels are retained under the alpha mask; detail protection only adjusts that mask from evidence in the photo.")
     # Off by default at the owner's request (29 Nov 2026): no REVIEW labels and no
     # NEEDS_REVIEW folder; photos export normally. FAILED (real processing errors)
     # is always kept. The checks still run, so switching this on brings REVIEW back.
@@ -575,7 +575,7 @@ for group_no in groups:
         if any(r["key"] in st.session_state.processed for r in group_records):
             if output_format == "Smart Contrast background JPEG":
                 st.caption(f"Smart Contrast background: **{smart_choice['name']}**. {smart_choice['reason']}")
-            warning = contrast_warning(bg_name, smart_choice)
+            warning = contrast_warning(bg_name, smart_choice) if quality_review else None
             if warning:
                 st.warning(warning)
         for rec in group_records:
@@ -605,14 +605,14 @@ for group_no in groups:
                         + (f" · upper: **{analysis['upper_name']}** · sole: **{analysis['sole_name']}**"
                            if analysis.get("upper_name") and analysis.get("sole_name") else "")
                     )
-                    if analysis.get("blends_with_original_bg"):
+                    if quality_review and analysis.get("blends_with_original_bg"):
                         st.warning(
                             "Parts of this shoe are close in colour to the original photo background "
                             f"(edge: {analysis['original_bg_blend_share']:.0%}, "
                             f"shoe colours: {analysis.get('original_bg_similar_colour_share', 0):.0%}). "
                             "Background removal is less reliable here: check edges, soles and laces closely."
                         )
-                else:
+                elif quality_review:
                     st.warning(f"Colour analysis unavailable: {analysis.get('error', 'not run')}. Check this photo manually.")
                 if result.get("detail_overlay") is not None:
                     if st.checkbox("Show detail check overlay", key=f"overlay_{rec['key']}"):
@@ -718,5 +718,5 @@ st.divider()
 st.caption(
     "Important: Background removal is model-based and can occasionally remove real shoe details or leave background fragments. "
     "Inspect every result before publishing. Grouping by capture time is a suggestion only. "
-    "Original uploads are not modified. The shoe is never enlarged and no generative shoe reconstruction is used."
+    "Original uploads are not modified. No generative shoe reconstruction is used: shoe pixels always come from the original photo."
 )

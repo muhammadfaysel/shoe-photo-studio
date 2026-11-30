@@ -233,8 +233,10 @@ def analyse_shoe(src_rgb: np.ndarray, alpha: np.ndarray) -> dict:
     sole_rim_pale_share, sole_rim_pale_L = 0.0, None
     if ys.size:
         # Bottom-facing band: in every column, the lowest part of the shoe (from
-        # its bottom edge up by ~7% of the shoe height). That is the sole.
-        k = max(4, int(0.07 * (bot_y - top_y)))
+        # its bottom edge up by ~18% of the shoe height). That is the sole:
+        # tall enough to reach a white midsole above a thin dark outsole strip
+        # (blue/black rubber under a white sole still counts as a white sole).
+        k = max(4, int(0.18 * (bot_y - top_y)))
         has = solid.any(axis=0)
         h_img = solid.shape[0]
         ybot = h_img - 1 - np.argmax(solid[::-1, :], axis=0)
@@ -339,6 +341,7 @@ MAX_SOLE_BLEND_SHARE = 0.10
 # the shoe counts as having a white sole. The background is then a neutral grey
 # at least SOLE_L_GAP lightness units darker than the sole.
 PALE_SOLE_RIM_SHARE = 0.18
+PALE_EDGE_SHARE = 0.12  # share of white / very light pixels on the whole outline that counts as "has white parts"
 SOLE_L_GAP = 15.0
 MAX_UPPER_BLEND_ON_GREY = 0.15
 
@@ -374,6 +377,14 @@ def choose_smart_background(analyses: list[dict]) -> dict:
     pale_share = float(np.mean(rim_shares)) if rim_shares else 0.0
     pale_sole = pale_share >= PALE_SOLE_RIM_SHARE and bool(rim_Ls)
     all_lab = np.concatenate([upper_lab, sole_lab]) if len(sole_lab) else upper_lab
+    # Same rule for a white / pale UPPER (white sneaker, white panels): when a
+    # good part of the shoe's outline is white or very light, white would make
+    # that edge fade, so the shoe gets the darker neutral grey too.
+    if not pale_sole and len(all_lab):
+        pale_edge = (all_lab[:, 0] >= 72) & (np.hypot(all_lab[:, 1], all_lab[:, 2]) < 25)
+        if float(pale_edge.mean()) >= PALE_EDGE_SHARE:
+            pale_sole = True
+            rim_Ls = [float(np.median(all_lab[pale_edge, 0]))]
 
     greys = [(n, c) for n, c in SMART_CANDIDATES_V2 if n != "Charcoal"]
     rows = []
